@@ -77,6 +77,20 @@ Filters can avoid bad trades; they cannot create edge that is not there. Costs
 **Mission Control**: `python -m crypto_agent.mission_control --runs <folder> --open`
 shows every agent of a runs folder live (one sub-folder per agent).
 
+**Orchestrator**: `python -m crypto_agent.orchestrator --runs <folder>` (every 15
+min; `--once` for one pass, `--no-share` to only report) learns from all agents
+at once. For every closed trade it rebuilds the best and worst open profit from
+stored bars and labels why it ended that way (target hit, trailing banked it,
+fees ate a small win, was winning and gave it back, wrong from the first bar).
+It aggregates by timeframe, side, regime, exit and leading module, writes advice
+backed by sample counts (`_orchestrator/report.json`, `relatorio.md`, and a
+Mission Control panel), and shares knowledge without touching any running
+agent's database: it drops `immigrants.json` (another agent's champion with a
+positive hold-out *and* positive live net) and `shared_lessons.json` (cross-agent
+patterns with 12+ trades) into each agent's data folder; the agent absorbs them
+itself. Immigrants enter the tail of the population and must still pass that
+agent's own walk-forward gate. Nothing is re-sent until the evidence changes.
+
 ## Quickstart
 
 ```bash

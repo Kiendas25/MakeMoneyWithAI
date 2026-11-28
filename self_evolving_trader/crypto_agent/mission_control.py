@@ -140,7 +140,7 @@ def agent_state(folder: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
 
 def runs_state(root: Path) -> Dict[str, Any]:
     agents = []
-    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+    for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("_")):
         if (d / "config.json").exists() or (d / "data").exists():
             try:
                 agents.append(agent_state(d))
@@ -149,7 +149,20 @@ def runs_state(root: Path) -> Dict[str, Any]:
     for a in agents:
         sc = a.get("start_cash") or 0
         a["return_pct"] = ((a.get("lifetime_pnl") or 0) / sc) if sc else 0.0
-    return {"generated_at": int(time.time() * 1000), "root": str(root), "agents": agents}
+    return {"generated_at": int(time.time() * 1000), "root": str(root), "agents": agents,
+            "orchestrator": orchestrator_state(root)}
+
+
+def orchestrator_state(root: Path) -> Optional[Dict[str, Any]]:
+    """The orchestrator's latest report, trimmed to what the panel shows."""
+    path = root / "_orchestrator" / "report.json"
+    try:
+        r = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    keys = ("generated_at", "totals", "why_losing", "why_winning", "advice", "by_timeframe",
+            "gave_back", "winners_capture", "shared", "recent")
+    return {k: r.get(k) for k in keys}
 
 
 def _is_local(value: str) -> bool:

@@ -16,6 +16,7 @@ two brains, so ``Ctrl-C`` and a restart resume mid-position without confusion.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -25,7 +26,7 @@ from typing import Any, Dict, List, Optional
 
 from .brain.memory import DualBrain, MemoryBias
 from .config import Config
-from .core.types import Candle, Position, Signal, Trade, timeframe_ms
+from .core.types import Candle, Lesson, Position, Signal, Trade, timeframe_ms
 from .data.providers import make_provider
 from .evolution.engine import EvolutionEngine, GenerationReport
 from .evolution.reflect import make_reflector
@@ -566,7 +567,7 @@ class TradingAgent:
         self, steps: int, history: Dict[str, List[Candle]], cycle: "CycleResult"
     ) -> List[str]:
         """Sleep and dream: consolidate memories, then evolve."""
-        lessons: List[str] = []
+        lessons: List[str] = self._absorb_shared_lessons()
         if self.cfg.consolidate_every_steps and steps % self.cfg.consolidate_every_steps == 0:
             written = self.brain.consolidate(self.reflector)
             lessons = [l.text for l in written]
@@ -577,6 +578,40 @@ class TradingAgent:
                 if any(r.promoted for r in reports):
                     self.refresh_champion()
         return lessons
+
+    def _absorb_shared_lessons(self) -> List[str]:
+        """Pull in what the orchestrator learned from the other agents.
+
+        The orchestrator never writes into this agent's databases (they belong
+        to this process); it drops a file and the agent ingests it here, then
+        renames it so each batch is learned once. The lessons enter Brain 2 as
+        ordinary evidence, so they shape the memory bias exactly as much as
+        their sample counts justify - no more.
+        """
+        from .orchestrator import LESSONS_FILE
+        path = self.cfg.root / LESSONS_FILE
+        if not path.exists():
+            return []
+        try:
+            items = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable %s: %s", path.name, exc)
+            items = []
+        finally:
+            try:
+                path.replace(path.with_suffix(".consumed"))
+            except OSError:
+                pass
+        lessons = [
+            Lesson(text=str(i["text"]), kind=str(i.get("kind", "regime")),
+                   weight=float(i.get("weight", 1.0)), meta=dict(i.get("meta") or {}))
+            for i in (items if isinstance(items, list) else [])
+            if isinstance(i, dict) and str(i.get("text", "")).strip()
+        ]
+        if lessons:
+            self.brain.b2.remember_many(lessons)
+            self.brain.b1.log_event("orchestrator", f"learned {len(lessons)} cross-agent lesson(s)")
+        return [l.text for l in lessons]
 
     # ------------------------------------------------------------------
     def run(self, max_steps: Optional[int] = None, on_step=None) -> List[CycleResult]:

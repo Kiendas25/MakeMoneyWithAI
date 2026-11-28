@@ -83,6 +83,17 @@
     <h2 style="margin-top:14px">Últimas decisões relevantes</h2>
     <div id="decisions" class="list"></div>
   </section>
+  <section class="full">
+    <h2>Orquestrador <span class="mute" id="o-upd" style="text-transform:none"></span></h2>
+    <div id="o-advice" class="list" style="max-height:none"></div>
+    <div class="grid2" style="margin-top:12px;grid-template-columns:1fr 1fr 1fr">
+      <div><h2>Porque perde</h2><div id="o-lose"></div></div>
+      <div><h2>Porque ganha</h2><div id="o-win"></div></div>
+      <div><h2>Por timeframe</h2><div id="o-tf"></div></div>
+    </div>
+    <h2 style="margin-top:14px">Diagnóstico das últimas trades (todos os agentes)</h2>
+    <div id="o-recent" class="list"></div>
+  </section>
 </main>
 <footer>Paper trading. O retorno "vida" desconta todos os rebentamentos (cada reinício perdeu a banca inteira). Nada aqui é aconselhamento financeiro.</footer>
 <script>
@@ -154,9 +165,25 @@ function render(s){
       || '<div class="mute">sem eventos de alto impacto próximos</div>';
   }
 }
+function bars(obj){
+  const e=Object.entries(obj||{}); if(!e.length) return '<div class="mute">sem dados</div>';
+  return e.map(([k,v])=>`<div style="margin:5px 0"><span>${esc(k)}</span> <span class="mute">${(v*100).toFixed(0)}%</span><div class="bar"><i style="width:${v*100}%"></i></div></div>`).join("");
+}
+function renderOrch(o){
+  if(!o){ $("o-advice").innerHTML='<div class="mute">O orquestrador ainda não correu (start_orchestrator).</div>'; return; }
+  const t=o.totals||{};
+  $("o-upd").textContent=`atualizado ${ago(o.generated_at)} atrás · ${t.n||0} trades analisadas`
+    + (t.n?` · acerto ${(t.win_rate*100).toFixed(0)}% · média ${pct(t.avg_pct/100,3)}`:"")
+    + (o.winners_capture!=null?` · ganhos guardam ${(o.winners_capture*100).toFixed(0)}% do melhor momento`:"");
+  $("o-advice").innerHTML=(o.advice||[]).map(a=>`<div>${esc(a.text)} <span class="mute">(base: ${a.n} trades)</span></div>`).join("");
+  $("o-lose").innerHTML=bars(o.why_losing); $("o-win").innerHTML=bars(o.why_winning);
+  const tf=Object.entries(o.by_timeframe||{});
+  $("o-tf").innerHTML=tf.map(([k,v])=>`<div>${esc(k)} <span class="mute">${v.n} trades</span> <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("")||'<div class="mute">sem dados</div>';
+  $("o-recent").innerHTML=(o.recent||[]).map(r=>`<div><time>${tm(r.exit_ts)}</time><b>${esc(r.agent)}</b> ${esc(r.symbol)} ${esc(r.side)} <span class="${cls(r.pnl_pct)}">${pct(r.pnl_pct)}</span> <span class="mute">melhor ${r.mfe==null?"–":pct(r.mfe)} · ${esc(r.reason_close)}</span> → ${esc(r.diagnosis)}</div>`).join("")||'<div class="mute">sem trades fechadas</div>';
+}
 async function tick(){
   try{
-    const r=await fetch("/api/state",{cache:"no-store"}); last=await r.json(); render(last);
+    const r=await fetch("/api/state",{cache:"no-store"}); last=await r.json(); render(last); renderOrch(last.orchestrator);
     $("dot").className="dot"; $("upd").textContent="ao vivo · "+new Date().toLocaleTimeString("pt-PT");
   }catch(e){ $("dot").className="dot stale"; $("upd").textContent="sem ligação ao servidor"; }
 }

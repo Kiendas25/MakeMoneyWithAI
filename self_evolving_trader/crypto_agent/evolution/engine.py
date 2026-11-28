@@ -18,6 +18,7 @@ Brain 1, so evolution resumes exactly where it left off after a restart.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import random
@@ -242,8 +243,57 @@ class EvolutionEngine:
     # ------------------------------------------------------------------
     # One generation
     # ------------------------------------------------------------------
+    def absorb_immigrants(self, population: List[Genome]) -> List[Genome]:
+        """Take in champions the orchestrator exported from sibling agents.
+
+        They replace the tail of the population (the newest random children,
+        never the elites at the front) and then have to survive this agent's
+        own walk-forward like anyone else: an immigrant is a candidate, not a
+        champion. The drop file is renamed once read so each batch is absorbed
+        exactly once.
+        """
+        from ..orchestrator import IMMIGRANTS_FILE
+        path = self.cfg.root / IMMIGRANTS_FILE
+        if not path.exists():
+            return population
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable %s: %s", path.name, exc)
+            payload = []
+        finally:
+            try:
+                path.replace(path.with_suffix(".consumed"))
+            except OSError:
+                pass
+        room = max(1, len(population) // 5)
+        keep = max(self.cfg.elite_count, len(population) - room)
+        have = {g.id for g in population}
+        arrivals: List[Genome] = []
+        for item in payload if isinstance(payload, list) else []:
+            genes = dict(item.get("genes") or {})
+            if not genes:
+                continue
+            if not self.cfg.allow_short:
+                genes["allow_short"] = 0
+            g = Genome.from_dict(genes, 0, f"immigrant:{item.get('from', '?')}")
+            if g.id in have:
+                continue
+            have.add(g.id)
+            arrivals.append(g)
+            if len(arrivals) >= room:
+                break
+        if not arrivals:
+            return population
+        population = list(population[:keep]) + arrivals + list(population[keep + len(arrivals):])
+        self.save_population(population)
+        self.brain.b1.log_event(
+            "immigrants", f"absorbed {len(arrivals)} champion(s) from "
+            + ", ".join(sorted({g.origin.split(':', 1)[1] for g in arrivals})))
+        return population
+
     def run_generation(self, history: "History") -> GenerationReport:
-        population = self.load_population()
+        population = self.absorb_immigrants(self.load_population())
         generation = self.brain.b1.last_generation() + 1
         nudges = self.gene_nudges()
 
