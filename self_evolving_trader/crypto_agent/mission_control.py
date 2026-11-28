@@ -109,16 +109,16 @@ def agent_state(folder: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
         risk = _kv(conn, "risk.state", {}) or {}
         out["halted"] = bool(risk.get("halted"))
         out["halt_reason"] = risk.get("halt_reason", "")
+        out["agent_heartbeat"] = _kv(conn, "agent.heartbeat")
         radar = _kv(conn, "radar.state")
         if radar:
             out["radar_state"] = {"events": radar.get("events", [])[-20:],
                                   "headlines": sorted(radar.get("headlines", []),
                                                       key=lambda h: -(h.get("seen_at") or 0))[:10]}
-    heartbeat = max(x for x in (out.get("last_event_ts"), out.get("last_decision_ts"), 0) if x is not None)
-    # An agent writes a 'waiting' decision only on new bars, but logs events and
-    # equity often; anything silent for 10 minutes is worth a look.
-    eq_last = out["equity_curve"][-1][0] if out.get("equity_curve") else 0
-    beat = max(heartbeat, eq_last)
+    # Decision and equity timestamps are *bar* times (a 1h agent's newest closed
+    # bar is 1-2 h old), so they cannot tell alive from dead. The agent writes a
+    # wall-clock heartbeat every cycle; events are wall-clock too.
+    beat = max(x for x in (out.get("agent_heartbeat"), out.get("last_event_ts"), 0) if x is not None)
     out["heartbeat_ts"] = beat
     out["status"] = "killed" if out["killed"] else ("halted" if out.get("halted") else
                     ("alive" if now_ms - beat < 10 * 60_000 else "silent"))

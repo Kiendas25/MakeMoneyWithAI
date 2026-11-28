@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 
 STEP_COUNT_KEY = "agent.steps"
 LAST_BAR_KEY = "agent.last_bar_ts"
+HEARTBEAT_KEY = "agent.heartbeat"
 
 
 @dataclass
@@ -188,6 +189,9 @@ class TradingAgent:
     def cycle(self, now_ms: Optional[int] = None) -> CycleResult:
         """Walk the whole universe once: perceive, then decide per symbol."""
         now = now_ms if now_ms is not None else int(time.time() * 1000)
+        # Wall-clock proof of life for dashboards. Bar timestamps cannot serve:
+        # a 1h agent's newest closed bar is always 1-2 hours old.
+        self.brain.b1.set_state(HEARTBEAT_KEY, int(time.time() * 1000))
         history = self.perceive(now)
         prices = {sym: candles[-1].close for sym, candles in history.items()}
         equity = self.broker.equity(prices) if prices else self.broker.cash

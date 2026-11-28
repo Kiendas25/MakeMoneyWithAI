@@ -93,3 +93,34 @@ class TestMissionControl(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHeartbeat(unittest.TestCase):
+    def test_hourly_agent_with_fresh_heartbeat_is_alive(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "1h"
+            d.mkdir()
+            (d / "config.json").write_text(json.dumps({"timeframe": "1h", "start_cash": 100.0}))
+            c = Config(data_dir=str(d / "data"), population_size=6, elite_count=2,
+                       evolve_every_steps=0, consolidate_every_steps=0)
+            agent = TradingAgent(c)
+            now = int(_t.time() * 1000)
+            agent.brain.b1.record_equity(now - 2 * 3600_000, 100.0, 100.0, 0.0)  # bar time: 2h old
+            agent.brain.b1.set_state("agent.heartbeat", now - 30_000)
+            agent.close()
+            from crypto_agent.mission_control import agent_state
+            self.assertEqual(agent_state(d, now)["status"], "alive")
+            self.assertEqual(agent_state(d, now + 20 * 60_000)["status"], "silent")
+
+    def test_cycle_writes_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = TradingAgent(Config(data_dir=tmp, population_size=6, elite_count=2,
+                                        evolve_every_steps=0, consolidate_every_steps=0,
+                                        history_bars=600, oos_bars=200))
+            try:
+                agent.cycle()
+                self.assertIsNotNone(agent.brain.b1.get_state("agent.heartbeat"))
+            finally:
+                agent.close()
