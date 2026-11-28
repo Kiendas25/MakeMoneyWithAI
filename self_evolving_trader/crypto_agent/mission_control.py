@@ -29,10 +29,23 @@ from urllib.parse import parse_qs, urlparse
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
-def _ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+class _ro:
+    """Read-only connection that is really *closed* on exit.
+
+    ``with sqlite3.connect(...)`` only commits or rolls back; it leaves the
+    connection - and its Windows file handles - open. Polled every 3 s, that
+    kept agents' brains locked against moving or archiving.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        self.conn.row_factory = sqlite3.Row
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.conn
+
+    def __exit__(self, *exc) -> None:
+        self.conn.close()
 
 
 def _kv(conn, key, default=None):

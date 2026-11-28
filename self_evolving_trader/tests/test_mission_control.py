@@ -124,3 +124,16 @@ class TestHeartbeat(unittest.TestCase):
                 self.assertIsNotNone(agent.brain.b1.get_state("agent.heartbeat"))
             finally:
                 agent.close()
+
+
+class TestConnectionsClosed(unittest.TestCase):
+    def test_read_only_connection_is_closed_after_use(self):
+        import sqlite3
+        from crypto_agent.mission_control import _ro
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "x.sqlite3"
+            sqlite3.connect(db).close()
+            with _ro(db) as conn:
+                conn.execute("select 1")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("select 1")
