@@ -43,6 +43,10 @@ class Config:
     # start_cash and keep going, counting each bust. Lessons are kept, so the
     # agent learns from the blow-up instead of stopping. Refused in live mode.
     paper_auto_reset: bool = False
+    # Optional learned entry filter (see strategy/metafilter.py). Empty = off.
+    # When set, the same filter gates entries in the live loop *and* inside
+    # every backtest evolution runs, so genomes are bred to work with it.
+    metafilter_path: str = ""
     data_dir: str = "./agent_data"
     seed: int = 7
     log_level: str = "INFO"

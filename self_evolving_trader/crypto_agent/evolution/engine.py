@@ -114,6 +114,8 @@ class EvolutionEngine:
         self.cfg = cfg
         self.brain = brain
         self.rng = rng or random.Random(cfg.seed)
+        from ..strategy.metafilter import hook_from_config
+        self.entry_hook = hook_from_config(cfg)
 
     # ------------------------------------------------------------------
     # Population persistence
@@ -187,7 +189,7 @@ class EvolutionEngine:
         pooled_oos_trades = 0
         worst_oos_dd = 0.0
         for symbol, candles in markets.items():
-            wf = walk_forward(genome, candles, self.cfg)
+            wf = walk_forward(genome, candles, self.cfg, entry_hook=self.entry_hook)
             in_score = fitness_score(wf.in_sample.metrics, benchmark_weight=self.cfg.benchmark_weight)
             oos_score = fitness_score(wf.out_sample.metrics, benchmark_weight=self.cfg.benchmark_weight)
             in_scores.append(in_score)

@@ -95,6 +95,8 @@ class TradingAgent:
         self.risk = RiskManager(cfg, self.brain.b1)
         self.engine = EvolutionEngine(cfg, self.brain)
         self.reflector = make_reflector(cfg)
+        from .strategy.metafilter import from_config as _metafilter
+        self.metafilter = _metafilter(cfg)
         self._stop = False
         self._champion: Optional[Genome] = None
         # Only a trading agent records what it booted with. An inspection
@@ -431,6 +433,20 @@ class TradingAgent:
             )
             return StepResult(candle.ts, candle.close, equity, "flat", signal.reason,
                               symbol=symbol, signal=signal)
+
+        if self.metafilter is not None:
+            from .strategy.metafilter import entry_features
+            feats = entry_features(genome, frame, i, signal,
+                                   rules.round_trip_cost(self.cfg.fee_bps, self.cfg.slippage_bps))
+            expected = self.metafilter.score(feats)
+            if expected < self.metafilter.threshold:
+                self.brain.b1.record_decision(
+                    candle.ts, symbol, "veto:metafilter", signal, genome.id, executed=False)
+                return StepResult(
+                    candle.ts, candle.close, equity, "veto:metafilter",
+                    f"meta-filter vetoed: expected {expected * 100:+.3f}% "
+                    f"< {self.metafilter.threshold * 100:+.3f}% ({signal.reason})",
+                    symbol=symbol, signal=signal)
 
         bias = self.brain.advice(symbol, signal)
         if bias.vetoes(signal.direction):

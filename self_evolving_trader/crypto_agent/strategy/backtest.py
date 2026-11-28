@@ -62,6 +62,7 @@ def simulate(
     cfg: Config,
     start_cash: Optional[float] = None,
     trade_from: int = 0,
+    entry_hook=None,
 ) -> BacktestResult:
     """Simulate ``genome`` over ``candles``.
 
@@ -69,6 +70,10 @@ def simulate(
     the indicators up: no signal, trade, equity point or benchmark price is
     taken before that index. Walk-forward uses it so a hold-out window is
     traded from its first bar instead of losing up to ~220 bars to warm-up.
+
+    ``entry_hook(genome, frame, i, signal) -> bool`` is asked before every
+    entry; returning False skips it. The live agent applies the same hook
+    (the meta-filter), so backtest and live cannot disagree about it.
     """
     if len(candles) - trade_from < 30 or len(candles) < 60:
         return BacktestResult(BacktestMetrics(final_equity=start_cash or cfg.start_cash))
@@ -135,7 +140,8 @@ def simulate(
                 # bar i + 1 to test.
                 position.stop = rules.update_trailing_stop(genome, frame, i, position)
 
-        if position is None and signal.direction != 0:
+        if position is None and signal.direction != 0 and (
+                entry_hook is None or entry_hook(genome, frame, i, signal)):
             equity_now = cash
             entry_raw = candle.close
             fill = entry_raw * (1 + slip) if signal.direction > 0 else entry_raw * (1 - slip)
@@ -393,7 +399,8 @@ def max_context_bars() -> int:
     return warm + hi.get("vol_len", 0) + 60
 
 
-def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> WalkForwardResult:
+def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config,
+                 entry_hook=None) -> WalkForwardResult:
     """Anchored, multi-fold walk-forward evaluation.
 
     A single fixed hold-out at the tail of history gets implicitly selected on
@@ -415,7 +422,7 @@ def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> Walk
     def _single_fold() -> WalkForwardResult:
         # Not enough history for an honest fit/hold-out split at all: fall
         # back to evaluating on everything, same as having no hold-out.
-        only = simulate(genome, candles, cfg)
+        only = simulate(genome, candles, cfg, entry_hook=entry_hook)
         return WalkForwardResult(
             in_sample=only, out_sample=only, folds=[Fold(only, only, (0, n), (0, n))]
         )
@@ -443,8 +450,9 @@ def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> Walk
         # window, so nothing from inside it leaks into the indicators early.
         ctx_start = max(0, hold_start - context_bars(genome))
         hold_slice = candles[ctx_start:hold_end]
-        fit_result = simulate(genome, fit_slice, cfg)
-        hold_result = simulate(genome, hold_slice, cfg, trade_from=hold_start - ctx_start)
+        fit_result = simulate(genome, fit_slice, cfg, entry_hook=entry_hook)
+        hold_result = simulate(genome, hold_slice, cfg, trade_from=hold_start - ctx_start,
+                               entry_hook=entry_hook)
         folds.append(Fold(fit_result, hold_result, (0, fit_end), (hold_start, hold_end)))
         fit_end = hold_end  # anchor: next fold's fit window absorbs this hold-out
 
