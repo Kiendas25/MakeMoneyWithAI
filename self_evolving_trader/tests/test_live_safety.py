@@ -378,3 +378,77 @@ class TestPaperBrokerReconcile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCapitalCapAndTestnet(CcxtBrokerTestCase):
+    """The agent's slice of a live account, and the testnet switch."""
+
+    def capped(self, cap=100.0, **kw):
+        self.cfg = Config(data_dir=self.tmp.name, mode="live", symbol="BTC/USDT",
+                          exchange="binance", min_notional=10.0, live_capital_cap=cap, **kw)
+        return CcxtBroker(self.cfg, self.brain)
+
+    def test_cap_limits_cash_and_ignores_preexisting_coins(self):
+        broker = self.capped(100.0)
+        # account holds 1000 USDT and 0.5 BTC the agent never bought
+        self.assertEqual(broker.cash, 100.0)
+        self.assertEqual(broker.holdings, {})
+        self.assertAlmostEqual(broker.equity({"BTC/USDT": 100.0}), 100.0)
+
+    def test_ledger_follows_the_agents_own_fills_and_survives_restart(self):
+        broker = self.capped(100.0)
+        broker.market_order("buy", 0.5, 100.0, 0, "BTC/USDT")  # 50 USDT + fee
+        self.assertAlmostEqual(broker.holdings["BTC/USDT"], 0.5)
+        self.assertAlmostEqual(broker.cash, 100.0 - 50.0 - 0.05)
+        reopened = CcxtBroker(self.cfg, self.brain)
+        self.assertAlmostEqual(reopened.cash, broker.cash)
+        self.assertAlmostEqual(reopened.holdings["BTC/USDT"], 0.5)
+
+    def test_reconcile_can_shrink_the_ledger_never_grow_it(self):
+        broker = self.capped(100.0)
+        broker.market_order("buy", 0.5, 100.0, 0, "BTC/USDT")
+        self.exchange.balance = {"free": {"USDT": 20.0, "BTC": 0.2}}
+        broker.reconcile()
+        self.assertAlmostEqual(broker.holdings["BTC/USDT"], 0.2)
+        self.assertLessEqual(broker.cash, 20.0)
+
+    def test_no_cap_keeps_the_old_whole_account_view(self):
+        broker = self.capped(0.0)
+        self.assertEqual(broker.cash, 1_000.0)
+
+    def test_sandbox_switch_is_applied(self):
+        calls = []
+        self.exchange.set_sandbox_mode = lambda on: calls.append(on)
+        self.capped(100.0, exchange_sandbox=True)
+        self.assertEqual(calls, [True])
+
+    def test_sandbox_on_an_exchange_without_testnet_refuses(self):
+        with self.assertRaises(RuntimeError):
+            self.capped(100.0, exchange_sandbox=True)
+
+    def test_live_requires_the_intrabar_guard(self):
+        with self.assertRaises(ValueError):
+            Config.load(None, mode="live", intrabar_guard=False)
+
+
+class TestKillFile(unittest.TestCase):
+    def test_kill_file_flattens_and_stops(self):
+        from pathlib import Path
+        from crypto_agent.agent import TradingAgent
+        from crypto_agent.core.types import Position
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=tmp, evolve_every_steps=0, consolidate_every_steps=0,
+                         population_size=6, elite_count=2, poll_seconds=0.0)
+            agent = TradingAgent(cfg)
+            try:
+                agent.broker.market_order("buy", 0.01, 100.0, 0, cfg.symbol)
+                agent.brain.b1.save_position(cfg.symbol, Position(
+                    symbol=cfg.symbol, qty=0.01, entry_price=100.0, entry_ts=0, stop=90.0,
+                    take_profit=120.0, genome_id=agent.champion.id, regime="range_mid_vol"))
+                (Path(tmp) / "KILL").write_text("stop")
+                cycles = agent.run(max_steps=5)
+                self.assertEqual(cycles, [])
+                self.assertEqual(agent.brain.b1.load_positions(), {})
+                self.assertTrue(agent.risk.halted)
+            finally:
+                agent.close()

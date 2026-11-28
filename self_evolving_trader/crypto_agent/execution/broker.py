@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 LIVE_CONFIRMATION_ENV = "CRYPTO_AGENT_CONFIRM_LIVE"
 LIVE_CONFIRMATION_VALUE = "I_UNDERSTAND_THE_RISK"
+LIVE_LEDGER_KEY = "broker.live_ledger"
 BROKER_STATE_KEY = "broker.state"
 
 
@@ -237,12 +238,34 @@ class CcxtBroker:
         password = os.environ.get("CRYPTO_AGENT_API_PASSWORD")
         if password:
             self.exchange.password = password
+        if cfg.exchange_sandbox:
+            set_sandbox = getattr(self.exchange, "set_sandbox_mode", None)
+            if set_sandbox is None:
+                raise RuntimeError(f"{cfg.exchange} has no sandbox/testnet in ccxt")
+            set_sandbox(True)
+            brain.log_event("broker", f"{cfg.exchange} TESTNET (sandbox) mode", level="WARNING")
         self.quote = cfg.symbol.split("/")[-1]
         self.base = cfg.symbol.split("/")[0]
         self.markets: Dict[str, Any] = {}
         self._load_markets()
         self._cash, self._holdings = self._fetch_live_book()
-        brain.log_event("broker", f"live ccxt broker armed on {cfg.exchange}", level="WARNING")
+        # Capital cap: a ledger of what the agent itself owns inside the
+        # account, persisted so a restart does not hand it the whole balance.
+        self._cap = float(cfg.live_capital_cap or 0.0)
+        state = brain.get_state(LIVE_LEDGER_KEY) or {}
+        self._budget = float(state.get("budget", min(self._cash, self._cap)))
+        self._agent_holdings: Dict[str, float] = {
+            str(k): float(v) for k, v in (state.get("holdings") or {}).items()}
+        if self._cap:
+            self._persist_ledger()
+        brain.log_event(
+            "broker", f"live ccxt broker armed on {cfg.exchange}"
+            + (f", capital cap {self._cap:,.2f} {self.quote}" if self._cap else ", NO capital cap"),
+            level="WARNING")
+
+    def _persist_ledger(self) -> None:
+        self.brain.set_state(LIVE_LEDGER_KEY, {"budget": self._budget,
+                                               "holdings": self._agent_holdings})
 
     # -- market metadata -------------------------------------------------
     def _load_markets(self) -> None:
@@ -362,15 +385,22 @@ class CcxtBroker:
 
     @property
     def cash(self) -> float:
+        if self._cap:
+            return max(0.0, min(self._cash, self._budget))
         return self._cash
 
     @property
     def holdings(self) -> Dict[str, float]:
+        if self._cap:
+            # Only what the agent bought, and never more than really exists.
+            return {s: min(q, self._holdings.get(s, 0.0))
+                    for s, q in self._agent_holdings.items()
+                    if min(q, self._holdings.get(s, 0.0)) > 1e-12}
         return dict(self._holdings)
 
     @property
     def qty(self) -> float:
-        return self._holdings.get(self.cfg.symbol, 0.0)
+        return self.holdings.get(self.cfg.symbol, 0.0)
 
     def equity(self, price: float | Mapping[str, float]) -> float:
         """Cash plus every holding marked to the prices given.
@@ -379,13 +409,13 @@ class CcxtBroker:
         exactly like ``PaperBroker.equity`` - ``TradingAgent.cycle()`` and
         ``status()`` always pass the mapping shape once any candles have been
         fetched, so accepting only a bare float here made every live cycle
-        raise ``TypeError`` before a single decision could be made.
+        raise ``TypeError`` before a single decision could be made. Under a
+        capital cap this is the agent's own slice of the account only.
         """
+        held = self.holdings
         if isinstance(price, Mapping):
-            return self._cash + sum(
-                qty * float(price.get(sym, 0.0)) for sym, qty in self._holdings.items()
-            )
-        return self._cash + self.qty * float(price)
+            return self.cash + sum(qty * float(price.get(sym, 0.0)) for sym, qty in held.items())
+        return self.cash + held.get(self.cfg.symbol, 0.0) * float(price)
 
     # -- orders --------------------------------------------------------
     def market_order(self, side: str, qty: float, price: float, ts: int,
@@ -463,6 +493,14 @@ class CcxtBroker:
             self._holdings.pop(market_symbol, None)
         else:
             self._holdings[market_symbol] = held
+        if self._cap:
+            self._budget -= signed * filled_price + fee
+            mine = self._agent_holdings.get(market_symbol, 0.0) + signed
+            if mine <= 1e-12:
+                self._agent_holdings.pop(market_symbol, None)
+            else:
+                self._agent_holdings[market_symbol] = mine
+            self._persist_ledger()
 
         self.brain.log_event(
             "fill",
@@ -503,6 +541,13 @@ class CcxtBroker:
                 corrected[f"holdings:{sym}"] = (local_qty, live_qty)
 
         self._cash, self._holdings = live_cash, live_holdings
+        if self._cap:
+            # The ledger can only shrink to what really exists, never grow.
+            self._budget = min(self._budget, live_cash)
+            self._agent_holdings = {s: min(q, live_holdings.get(s, 0.0))
+                                    for s, q in self._agent_holdings.items()
+                                    if min(q, live_holdings.get(s, 0.0)) > 1e-12}
+            self._persist_ledger()
 
         open_orders = 0
         fetch_open = getattr(self.exchange, "fetch_open_orders", None)

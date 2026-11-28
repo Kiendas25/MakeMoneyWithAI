@@ -574,6 +574,9 @@ class TradingAgent:
         try:
             while not self._stop and (max_steps is None or len(cycles) < max_steps):
                 started = time.time()
+                if self.kill_requested():
+                    self.flatten_and_stop("KILL file found")
+                    break
                 try:
                     cycle = self.cycle()
                     failures = 0
@@ -600,6 +603,30 @@ class TradingAgent:
             self.brain.b1.log_event("stop", f"agent stopped after {len(cycles)} cycles")
             _release_lock(lock)
         return cycles
+
+    def kill_requested(self) -> bool:
+        """An operator-owned emergency stop: create ``<data_dir>/KILL``."""
+        from pathlib import Path
+        return (Path(self.cfg.data_dir) / "KILL").exists()
+
+    def flatten_and_stop(self, why: str) -> List[StepResult]:
+        """Close every open position at market and stop the loop."""
+        results: List[StepResult] = []
+        now = int(time.time() * 1000)
+        for symbol, position in self.brain.b1.load_positions().items():
+            try:
+                price = self.latest_price(symbol) or position.entry_price
+                signal = Signal(0, 0.0, f"kill switch: {why}", {}, position.regime)
+                results.append(self._close_position(
+                    symbol, position, self._genome_for_position(position), "kill_switch",
+                    price, now, signal))
+            except Exception as exc:  # keep trying the rest; report loudly
+                log.error("kill switch could not close %s: %s", symbol, exc)
+                self.brain.b1.log_event("kill_error", f"{symbol}: {exc}", level="ERROR")
+        self.risk.halt(f"kill switch: {why}")
+        self.brain.b1.log_event("kill", f"flattened {len(results)} positions: {why}", level="ERROR")
+        self._stop = True
+        return results
 
     def _notional_held(self, prices: Dict[str, float]) -> Dict[str, float]:
         """Current exposure per market, in quote currency."""

@@ -30,6 +30,14 @@ class Config:
     timeframe: str = "1h"
     provider: str = "synthetic"  # synthetic | binance | ccxt
     exchange: str = "binance"  # used when provider == ccxt
+    # Live only: route orders to the exchange's test network (fake money,
+    # real order flow). Needs testnet API keys, not your real ones.
+    exchange_sandbox: bool = False
+    # Live only: the most quote currency (e.g. USDT) the agent may treat as
+    # its own. 0 = no cap (the whole free balance). With a cap the agent
+    # also only counts coins it bought itself, so pre-existing holdings in
+    # the account are never sized against or sold.
+    live_capital_cap: float = 0.0
     history_bars: int = 1500
 
     # --- runtime ---
@@ -198,6 +206,10 @@ class Config:
             raise ValueError("max_position_pct must be in (0, 1]")
         if not 0 < self.max_drawdown_pct <= 1.0:
             raise ValueError("max_drawdown_pct must be in (0, 1]")
+        if self.mode == "live" and not self.intrabar_guard:
+            raise ValueError("live mode requires intrabar_guard: stops must be watched between bars")
+        if self.live_capital_cap < 0:
+            raise ValueError("live_capital_cap must be >= 0")
         if self.paper_auto_reset and self.mode == "live":
             raise ValueError("paper_auto_reset is paper-only; a live agent must stay halted")
         if self.population_size < 4:
