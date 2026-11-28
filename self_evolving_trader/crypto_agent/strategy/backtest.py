@@ -145,13 +145,14 @@ def simulate(
             equity_now = cash
             entry_raw = candle.close
             fill = entry_raw * (1 + slip) if signal.direction > 0 else entry_raw * (1 - slip)
-            stop, take_profit = rules.initial_stops(genome, frame, i, fill, signal.direction)
+            stop, take_profit = rules.initial_stops(genome, frame, i, fill, signal.direction,
+                                                    probe=rules.is_probe(signal))
             qty = position_size(
                 equity_now,
                 fill,
                 stop,
                 cfg,
-                float(genome.genes["risk_scale"]),
+                float(genome.genes["risk_scale"]) * rules.probe_size_mult(genome, signal),
                 cash=cash if signal.direction > 0 else None,
             )
             if qty > 0:

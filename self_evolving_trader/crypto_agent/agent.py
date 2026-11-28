@@ -484,7 +484,9 @@ class TradingAgent:
             )
 
         entry_hint = candle.close
-        stop, take_profit = rules.initial_stops(genome, frame, i, entry_hint, signal.direction)
+        probe = rules.is_probe(signal)
+        stop, take_profit = rules.initial_stops(genome, frame, i, entry_hint, signal.direction,
+                                                probe=probe)
         decision = self.risk.check_entry(
             equity=equity,
             cash=self.broker.cash,
@@ -492,7 +494,7 @@ class TradingAgent:
             stop=stop,
             signal=signal,
             risk_scale=float(genome.genes["risk_scale"]),
-            size_mult=bias.size_mult * radar_mult,
+            size_mult=bias.size_mult * radar_mult * rules.probe_size_mult(genome, signal),
             now_ms=candle.ts,
             symbol=symbol,
             open_positions=open_positions,
@@ -534,7 +536,8 @@ class TradingAgent:
                 "fill_partial",
                 f"{symbol}: filled {filled_qty:.8f} of {decision.qty:.8f} requested",
                 {"requested": decision.qty, "filled": filled_qty}, level="WARNING")
-        stop, take_profit = rules.initial_stops(genome, frame, i, fill.price, signal.direction)
+        stop, take_profit = rules.initial_stops(genome, frame, i, fill.price, signal.direction,
+                                                probe=probe)
         position = Position(
             symbol=symbol,
             qty=filled_qty * signal.direction,

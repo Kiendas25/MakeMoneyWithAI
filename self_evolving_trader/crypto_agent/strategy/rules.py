@@ -261,28 +261,58 @@ def signal_at(genome: Genome, frame: Frame, i: int) -> Signal:
 
     threshold = float(g["entry_threshold"])
     direction = 0
+    probe = False
     if score >= threshold:
         direction = 1
     elif score <= -threshold and bool(g["allow_short"]):
         direction = -1
+    else:
+        frac = float(g.get("probe_frac", 1.0))
+        if frac < 1.0:
+            if score > 0 and score >= threshold * frac:
+                direction, probe = 1, True
+            elif score < 0 and score <= -threshold * frac and bool(g["allow_short"]):
+                direction, probe = -1, True
+        if probe and frame.min_edge > 0 and atr and close > 0:
+            # The probe's nearer target must still pay for the round trip.
+            probe_target = float(g["tp_atr_mult"]) * float(g.get("probe_tp", 1.0)) * atr / close
+            if probe_target < frame.min_edge:
+                return Signal(
+                    0, score,
+                    f"probe target {probe_target * 100:.2f}% below the "
+                    f"{frame.min_edge * 100:.2f}% cost floor",
+                    {**scores, "vol": vol or 0.0, "target": probe_target}, regime)
 
     lead = max(scores.items(), key=lambda kv: abs(kv[1]))
+    side = "long" if direction > 0 else "short" if direction < 0 else "stand aside"
     reason = (
-        f"{'long' if direction > 0 else 'short' if direction < 0 else 'stand aside'} "
+        f"{'probe ' if probe else ''}{side} "
         f"score {score:+.2f} vs {threshold:.2f}, led by {lead[0]} ({lead[1]:+.2f})"
     )
     features = {**scores, "score": score, "vol": vol or 0.0, "atr": frame.atr[i] or 0.0}
+    if probe:
+        features["probe"] = 1.0
     return Signal(direction, score, reason, features, regime)
 
 
+def is_probe(signal: Signal) -> bool:
+    return bool(signal.features.get("probe")) if signal.features else False
+
+
+def probe_size_mult(genome: Genome, signal: Signal) -> float:
+    return float(genome.genes.get("probe_size", 1.0)) if is_probe(signal) else 1.0
+
+
 def initial_stops(genome: Genome, frame: Frame, i: int, entry_price: float,
-                  direction: int) -> tuple[Optional[float], Optional[float]]:
+                  direction: int, probe: bool = False) -> tuple[Optional[float], Optional[float]]:
     atr = frame.atr[i]
     if not atr or atr <= 0:
         return None, None
     g = genome.genes
     stop_dist = float(g["stop_atr_mult"]) * atr
     tp_dist = float(g["tp_atr_mult"]) * atr
+    if probe:  # low confidence: bank a smaller win sooner
+        tp_dist *= float(g.get("probe_tp", 1.0))
     if direction > 0:
         return entry_price - stop_dist, entry_price + tp_dist
     return entry_price + stop_dist, entry_price - tp_dist

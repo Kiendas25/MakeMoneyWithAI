@@ -90,6 +90,19 @@ GENE_SPECS: Dict[str, Gene] = {
                                "in a range, rotate this fraction of the module "
                                "weight from trend/breakout to mean-reversion",
                                default=0.0),
+
+    # --- low-confidence probes ---
+    # A positive score that falls short of entry_threshold may still open a
+    # *probe*: a smaller position with a nearer target, so a weak edge is
+    # banked quickly instead of being given room to turn. Whether that pays is
+    # for evolution to find out: probe_frac 1.0 means "never probe", which is
+    # also what genomes bred before these genes existed get.
+    "probe_frac": Gene("float", 0.3, 1.0,
+                       "probe when |score| >= this fraction of entry_threshold; 1 = never",
+                       default=1.0),
+    "probe_size": Gene("float", 0.2, 0.8, "probe size relative to a full entry", default=0.5),
+    "probe_tp": Gene("float", 0.3, 1.0, "probe target as a fraction of the full target",
+                     default=0.5),
 }
 
 

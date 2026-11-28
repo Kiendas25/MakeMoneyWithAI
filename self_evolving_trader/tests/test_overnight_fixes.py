@@ -98,3 +98,44 @@ class HoldOutIsTradedFromItsFirstBar(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeEntries(unittest.TestCase):
+    def frame_with_score(self, genome, candles):
+        return rules.compute_frame(genome, candles)
+
+    def test_probes_are_off_for_genomes_without_the_genes(self):
+        g = Genome.random(random.Random(1))
+        for k in ("probe_frac", "probe_size", "probe_tp"):
+            g.genes.pop(k, None)
+        candles = gbm(900, 0.01, seed=3)
+        frame = rules.compute_frame(g, candles)
+        for i in range(frame.warmup, len(candles)):
+            self.assertFalse(rules.is_probe(rules.signal_at(g, frame, i)))
+
+    def test_probe_opens_below_threshold_with_nearer_target_and_smaller_size(self):
+        g = Genome.random(random.Random(2))
+        g.genes.update(entry_threshold=0.8, probe_frac=0.3, probe_size=0.4, probe_tp=0.5,
+                       allow_short=False, tp_atr_mult=10.0, max_vol=0.15)
+        candles = gbm(1500, 0.01, drift=0.001, seed=4)
+        frame = rules.compute_frame(g, candles)
+        probes = [i for i in range(frame.warmup, len(candles))
+                  if rules.is_probe(rules.signal_at(g, frame, i))]
+        self.assertTrue(probes)
+        i = probes[0]
+        sig = rules.signal_at(g, frame, i)
+        self.assertTrue(0 < sig.score < 0.8)
+        self.assertEqual(sig.direction, 1)
+        _, full = rules.initial_stops(g, frame, i, 100.0, 1)
+        _, near = rules.initial_stops(g, frame, i, 100.0, 1, probe=True)
+        self.assertAlmostEqual(near - 100.0, (full - 100.0) * 0.5)
+        self.assertAlmostEqual(rules.probe_size_mult(g, sig), 0.4)
+
+    def test_probe_must_clear_the_cost_floor(self):
+        g = Genome.random(random.Random(3))
+        g.genes.update(entry_threshold=0.8, probe_frac=0.3, probe_tp=0.3, tp_atr_mult=0.8,
+                       allow_short=False, max_vol=0.15)
+        candles = gbm(1500, 0.002, drift=0.0003, seed=5)
+        frame = rules.compute_frame(g, candles, min_edge=0.01)
+        for i in range(frame.warmup, len(candles)):
+            self.assertFalse(rules.is_probe(rules.signal_at(g, frame, i)))
