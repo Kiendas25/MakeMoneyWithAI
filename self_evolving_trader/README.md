@@ -24,6 +24,59 @@ Runs on the **standard library alone** — no numpy, no pandas, no framework.
 
 ---
 
+## Overnight audit (2026-11-28): what changed and what it measured
+
+All numbers below come from ~3 years of real Binance 1h/4h candles for ten
+coins, not from synthetic data.
+
+**Two bugs that were quietly deciding results**
+
+- *Regimes were a constant.* `regime_at` used daily-bar cut-offs; on BTC 1h,
+  95% of bars were `range_low_vol`. It now measures trend as drift against
+  noise over the slope window and volatility against its own 240-bar mean,
+  which gives the same meaning on any timeframe (BTC 1h: 69% range,
+  15% up, 16% down; vol bands 25/52/23).
+- *Hold-outs lost half their bars to warm-up.* Each walk-forward hold-out was
+  simulated alone, so a slow genome burned up to ~220 of 400 bars before it
+  could trade, failed the trade-count gate, and promotion leaned toward fast,
+  noisy genomes. Hold-outs now get indicator-only context from the bars before
+  them, and every genome is compared on the same windows.
+
+**Live realism**
+
+- *Intrabar guard*: between bar closes the agent watches the live price of
+  open positions every poll and exits at that price when a stop or target is
+  crossed. Bar-close exits fill at the close, not at the level the bar touched
+  (paper used to look better than live could be).
+- Live hardening (live stays off unless you turn it on): `live_capital_cap`
+  (the agent only sizes and sells its own slice of the account),
+  `exchange_sandbox` (testnet), a `KILL` file in the data dir that flattens
+  and stops, and live mode now requires the intrabar guard.
+- `paper_auto_reset` (paper only): a busted book is restored and counted, so
+  small experiments keep learning; Mission Control subtracts every bust.
+
+**Learned helpers (both off by default, both must earn their place)**
+
+- *Meta-filter* (`metafilter_path`, `models/metafilter_1h.json`): a boosted-tree
+  model that scores each entry's expected net return from features known at
+  the entry bar. On the ten best unseen genomes, in the untouched last 20% of
+  time, it turned -0.165%/trade into +0.291%/trade while keeping 25% of
+  trades, and improved 9 of 10 markets - but profit is **not** proven
+  (P(mean > 0) = 0.82, worse than unfiltered in 3 of 8 months). It runs as an
+  A/B paper agent first.
+- *Radar* (`radar_enabled`, `news_model_path`): blocks entries around
+  high-impact USD calendar events and shrinks/blocks them on high-risk crypto
+  headlines scored by a TF-IDF model trained on real post-headline moves.
+
+**The finding that matters most.** Across 796k simulated trades from 120
+random genomes the average trade lost 0.29% - almost exactly the 0.30% round
+trip. Before costs these indicator strategies have roughly zero edge on 1h.
+Filters can avoid bad trades; they cannot create edge that is not there. Costs
+(fee tier, BNB discount, maker orders) and timeframe are first-order levers.
+
+**Mission Control**: `python -m crypto_agent.mission_control --runs <folder> --open`
+shows every agent of a runs folder live (one sub-folder per agent).
+
 ## Quickstart
 
 ```bash
