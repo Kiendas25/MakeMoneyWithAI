@@ -20,5 +20,8 @@ crypto-agent = "crypto_agent.cli:main"
 [tool.setuptools.packages.find]
 include = ["crypto_agent*"]
 
+[tool.setuptools.package-data]
+crypto_agent = ["mission_control.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

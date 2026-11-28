@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JAI · Mission Control</title>
+<style>
+  :root{--bg:#0b0e13;--panel:#121722;--line:#1f2633;--ink:#e6e9ef;--mute:#8a93a6;--up:#2fd08a;--down:#ff5c6c;--warn:#f5b342;--acc:#6ea8ff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:18px;padding:16px 24px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(11,14,19,.92);backdrop-filter:blur(6px);z-index:2}
+  h1{font-size:17px;margin:0;letter-spacing:.3px}
+  h1 b{color:var(--acc)}
+  .live{display:flex;align-items:center;gap:7px;color:var(--mute);font-size:12px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--up);box-shadow:0 0 0 0 rgba(47,208,138,.6);animation:p 2s infinite}
+  .dot.stale{background:var(--down);animation:none}
+  @keyframes p{70%{box-shadow:0 0 0 7px rgba(47,208,138,0)}100%{box-shadow:0 0 0 0 rgba(47,208,138,0)}}
+  .kpis{display:flex;gap:22px;margin-left:auto}
+  .kpi small{display:block;color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+  .kpi span{font-size:16px;font-variant-numeric:tabular-nums;font-weight:600}
+  main{padding:18px 24px;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(320px,1fr);gap:18px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+  section h2{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.7px;margin:0 0 10px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  th{color:var(--mute);font-weight:500;font-size:11px;text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:7px 8px;text-align:right;border-bottom:1px solid #171d28;white-space:nowrap}
+  th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+  tr.row{cursor:pointer}
+  tr.row:hover{background:#161c28}
+  tr.sel{background:#18223a}
+  .up{color:var(--up)}.down{color:var(--down)}.mute{color:var(--mute)}
+  .pill{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid var(--line)}
+  .pill.alive{color:var(--up);border-color:#1f5a41}.pill.halted,.pill.killed,.pill.error{color:var(--down);border-color:#6a2430}
+  .pill.silent,.pill.starting{color:var(--warn);border-color:#6a5220}
+  .tag{font-size:10px;padding:1px 6px;border-radius:5px;background:#1d2740;color:var(--acc);margin-left:6px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .list{max-height:260px;overflow:auto}
+  .list div{padding:6px 0;border-bottom:1px solid #171d28;font-size:13px}
+  .list time{color:var(--mute);font-size:11px;margin-right:8px;font-variant-numeric:tabular-nums}
+  .bar{height:6px;background:#1a2130;border-radius:3px;overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}
+  button.kill{background:#3a1218;color:#ffb3bb;border:1px solid #6a2430;border-radius:8px;padding:6px 12px;cursor:pointer;font-weight:600}
+  button.kill:disabled{opacity:.4;cursor:default}
+  .full{grid-column:1/-1}
+  footer{color:var(--mute);font-size:12px;padding:0 24px 24px}
+  svg text{fill:var(--mute);font-size:10px}
+  @media(max-width:1100px){main{grid-template-columns:1fr}.kpis{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1><b>JAI</b> · Mission Control</h1>
+  <div class="live"><span class="dot" id="dot"></span><span id="upd">a ligar…</span></div>
+  <div class="kpis">
+    <div class="kpi"><small>Agentes ativos</small><span id="k-alive">–</span></div>
+    <div class="kpi"><small>P&amp;L total (vida)</small><span id="k-pnl">–</span></div>
+    <div class="kpi"><small>Trades</small><span id="k-trades">–</span></div>
+    <div class="kpi"><small>Rebentamentos</small><span id="k-resets">–</span></div>
+  </div>
+</header>
+<main>
+  <section class="full">
+    <h2>Torneio <span class="mute" style="text-transform:none">clica numa linha para ver o detalhe</span></h2>
+    <table>
+      <thead><tr><th>Agente</th><th>Estado</th><th>Equity</th><th>Retorno (vida)</th><th>Rebent.</th><th>Trades</th><th>Acerto</th><th>Média/trade</th><th>Taxas</th><th>Posições</th><th>Curva</th><th>Atividade</th></tr></thead>
+      <tbody id="board"></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span id="d-title">Detalhe</span><button class="kill" id="kill" disabled>KILL</button></h2>
+    <div id="chart"></div>
+    <div class="grid2" style="margin-top:12px">
+      <div><h2>Posições abertas</h2><div id="pos" class="list"></div></div>
+      <div><h2>Decisões (sem contar flat/hold)</h2><div id="mix"></div></div>
+    </div>
+    <h2 style="margin-top:14px">Últimas trades</h2>
+    <div id="trades" class="list"></div>
+  </section>
+  <section>
+    <h2>Radar de eventos e notícias</h2>
+    <div id="radar" class="list"></div>
+    <h2 style="margin-top:14px">Eventos do agente</h2>
+    <div id="events" class="list"></div>
+    <h2 style="margin-top:14px">Últimas decisões relevantes</h2>
+    <div id="decisions" class="list"></div>
+  </section>
+</main>
+<footer>Paper trading. O retorno "vida" desconta todos os rebentamentos (cada reinício perdeu a banca inteira). Nada aqui é aconselhamento financeiro.</footer>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money = v => v == null ? "–" : v.toLocaleString("pt-PT",{minimumFractionDigits:2,maximumFractionDigits:2});
+const pct = (v,d=2) => v == null ? "–" : (v>=0?"+":"") + (v*100).toFixed(d) + "%";
+const cls = v => v == null ? "" : v > 0 ? "up" : v < 0 ? "down" : "";
+const tm = ms => ms ? new Date(ms).toLocaleString("pt-PT",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}) : "–";
+const ago = ms => { if(!ms) return "–"; const s=(Date.now()-ms)/1000; return s<90?Math.round(s)+"s":s<5400?Math.round(s/60)+"m":Math.round(s/3600)+"h"; };
+let selected = localStorage.getItem("mc.sel") || null, last = null;
+
+function spark(curve, w=110, h=28){
+  if(!curve || curve.length<2) return '<span class="mute">–</span>';
+  const ys=curve.map(p=>p[1]), lo=Math.min(...ys), hi=Math.max(...ys), r=(hi-lo)||1;
+  const pts=ys.map((y,i)=>`${(i/(ys.length-1)*w).toFixed(1)},${(h-2-(y-lo)/r*(h-4)).toFixed(1)}`).join(" ");
+  const c = ys[ys.length-1]>=ys[0] ? "var(--up)" : "var(--down)";
+  return `<svg width="${w}" height="${h}"><polyline points="${pts}" fill="none" stroke="${c}" stroke-width="1.5"/></svg>`;
+}
+function bigChart(a){
+  const c=a.equity_curve||[]; const W=$("chart").clientWidth||600, H=220, P=36;
+  if(c.length<2){ $("chart").innerHTML='<div class="mute" style="padding:40px 0;text-align:center">Ainda sem histórico de equity.</div>'; return; }
+  const xs=c.map(p=>p[0]), ys=c.map(p=>p[1]); const x0=xs[0], x1=xs[xs.length-1]||x0+1;
+  const lo=Math.min(...ys, a.start_cash), hi=Math.max(...ys, a.start_cash), r=(hi-lo)||1;
+  const X=t=>P+(t-x0)/((x1-x0)||1)*(W-P-8), Y=v=>H-20-(v-lo)/r*(H-36);
+  const line=c.map(p=>`${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ");
+  const base=Y(a.start_cash); const up=ys[ys.length-1]>=a.start_cash;
+  $("chart").innerHTML=`<svg width="${W}" height="${H}">
+    <line x1="${P}" x2="${W-8}" y1="${base}" y2="${base}" stroke="#2a3346" stroke-dasharray="4 4"/>
+    <text x="2" y="${base+3}">${money(a.start_cash)}</text>
+    ${Math.abs(Y(hi)+10-base)>14?`<text x="2" y="${Y(hi)+10}">${money(hi)}</text>`:""}
+    ${Math.abs(Y(lo)-base)>14?`<text x="2" y="${Y(lo)}">${money(lo)}</text>`:""}
+    <polyline points="${line}" fill="none" stroke="${up?"var(--up)":"var(--down)"}" stroke-width="2"/>
+    <text x="${P}" y="${H-4}">${tm(x0)}</text><text x="${W-120}" y="${H-4}">${tm(x1)}</text></svg>`;
+}
+function render(s){
+  const A=s.agents||[];
+  $("k-alive").textContent = `${A.filter(a=>a.status==="alive").length}/${A.length}`;
+  const pnl=A.reduce((t,a)=>t+(a.lifetime_pnl||0),0); $("k-pnl").innerHTML=`<span class="${cls(pnl)}">${pnl>=0?"+":""}${money(pnl)}</span>`;
+  $("k-trades").textContent=A.reduce((t,a)=>t+(a.trades||0),0);
+  $("k-resets").textContent=A.reduce((t,a)=>t+(a.resets||0),0);
+  const sorted=[...A].sort((a,b)=>(b.return_pct||0)-(a.return_pct||0));
+  if(!selected || !A.find(a=>a.name===selected)) selected = sorted[0] && sorted[0].name;
+  $("board").innerHTML = sorted.map(a=>`<tr class="row ${a.name===selected?"sel":""}" data-n="${esc(a.name)}">
+    <td><b>${esc(a.name)}</b>${a.metafilter?'<span class="tag">FILTRO</span>':""}${a.radar?'<span class="tag">RADAR</span>':""}${a.mode==="live"?'<span class="tag" style="color:var(--down)">LIVE</span>':""}</td>
+    <td><span class="pill ${esc(a.status)}">${esc(a.status)}</span></td>
+    <td>${money(a.equity)}</td><td class="${cls(a.return_pct)}">${pct(a.return_pct)}</td>
+    <td class="${a.resets?"down":""}">${a.resets??0}</td><td>${a.trades??0}</td>
+    <td>${a.win_rate==null?"–":(a.win_rate*100).toFixed(0)+"%"}</td>
+    <td class="${cls(a.avg_trade_pct)}">${pct(a.avg_trade_pct,3)}</td><td class="mute">${money(a.fees)}</td>
+    <td>${(a.positions||[]).length}</td><td>${spark(a.equity_curve)}</td><td class="mute">${ago(a.heartbeat_ts)}</td></tr>`).join("");
+  document.querySelectorAll("tr.row").forEach(tr=>tr.onclick=()=>{selected=tr.dataset.n;localStorage.setItem("mc.sel",selected);render(last);});
+  const a=A.find(x=>x.name===selected); if(!a) return;
+  $("d-title").innerHTML=`${esc(a.name)} · ${esc(a.timeframe)} · ${a.champion?`campeão gen ${a.champion.generation} (oos ${(+a.champion.oos_fitness).toFixed(3)})`:"sem campeão"}`;
+  $("kill").disabled = a.status==="killed" || a.status==="starting";
+  bigChart(a);
+  $("pos").innerHTML=(a.positions||[]).map(p=>`<div><b>${esc(p.symbol)}</b> ${p.qty>0?"long":"short"} @ ${money(p.entry_price)}<br><span class="mute">stop ${money(p.stop)} · alvo ${money(p.take_profit)} · ${esc(p.regime)}</span></div>`).join("")||'<div class="mute">nenhuma</div>';
+  const mix=Object.entries(a.action_mix||{}).filter(([k])=>!["flat","hold","waiting"].includes(k)); const mx=Math.max(1,...mix.map(m=>m[1]));
+  $("mix").innerHTML=mix.map(([k,n])=>`<div style="margin:5px 0"><span>${esc(k)}</span> <span class="mute">${n}</span><div class="bar"><i style="width:${n/mx*100}%"></i></div></div>`).join("")||'<div class="mute">sem decisões ainda</div>';
+  $("trades").innerHTML=(a.recent_trades||[]).map(t=>`<div><time>${tm(t.exit_ts)}</time><b>${esc(t.symbol)}</b> ${esc(t.side)} <span class="${cls(t.pnl)}">${pct(t.pnl_pct)} (${t.pnl>=0?"+":""}${money(t.pnl)})</span> <span class="mute">${esc(t.reason_close)}</span></div>`).join("")||'<div class="mute">sem trades ainda</div>';
+  $("events").innerHTML=(a.events||[]).map(e=>`<div><time>${tm(e.ts)}</time><span class="${e.level==="ERROR"?"down":e.level==="WARNING"?"":"mute"}">${esc(e.kind)}</span> ${esc(e.message).slice(0,160)}</div>`).join("");
+  $("decisions").innerHTML=(a.recent_decisions||[]).map(d=>`<div><time>${tm(d.ts)}</time><b>${esc(d.symbol)}</b> ${esc(d.action)}<br><span class="mute">${esc(d.reason).slice(0,150)}</span></div>`).join("")||'<div class="mute">nada ainda</div>';
+  const R=A.map(x=>x.radar_state).find(Boolean);
+  if(!R){ $("radar").innerHTML='<div class="mute">Radar desligado em todos os agentes.</div>'; }
+  else {
+    const now=Date.now(); const ev=(R.events||[]).filter(e=>e.impact==="High"&&e.ts>now-3*3600e3).sort((x,y)=>x.ts-y.ts).slice(0,6);
+    $("radar").innerHTML=ev.map(e=>`<div><time>${tm(e.ts)}</time><b>${esc(e.country)}</b> ${esc(e.title)}</div>`).join("")
+      + (R.headlines||[]).map(h=>`<div><time>${tm(h.ts||h.seen_at)}</time>${esc(h.title)} <span class="${h.logit>0?"down":"mute"}">risco ${(+h.logit).toFixed(2)}</span></div>`).join("")
+      || '<div class="mute">sem eventos de alto impacto próximos</div>';
+  }
+}
+async function tick(){
+  try{
+    const r=await fetch("/api/state",{cache:"no-store"}); last=await r.json(); render(last);
+    $("dot").className="dot"; $("upd").textContent="ao vivo · "+new Date().toLocaleTimeString("pt-PT");
+  }catch(e){ $("dot").className="dot stale"; $("upd").textContent="sem ligação ao servidor"; }
+}
+$("kill").onclick=async()=>{
+  if(!selected) return;
+  if(!confirm(`KILL "${selected}"?\nFecha todas as posições desse agente a mercado e pára-o.`)) return;
+  const r=await fetch("/api/kill?agent="+encodeURIComponent(selected),{method:"POST",headers:{"X-Mission-Control":"1"}});
+  alert(r.ok?"KILL enviado. O agente fecha tudo no próximo ciclo.":"Falhou: "+r.status); tick();
+};
+window.addEventListener("resize",()=>last&&render(last));
+tick(); setInterval(tick,3000);
+</script>
+</body>
+</html>
