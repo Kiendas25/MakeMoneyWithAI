@@ -16,6 +16,7 @@ two brains, so ``Ctrl-C`` and a restart resume mid-position without confusion.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -507,8 +508,12 @@ class TradingAgent:
             holdings=self._notional_held(prices or {}),
         )
         if not decision.approved:
+            # Keep *why* the risk manager refused next to the signal: "veto:risk"
+            # alone cannot tell a cluster cap from a cooldown or a daily limit.
             self.brain.b1.record_decision(
-                candle.ts, symbol, "veto:risk", signal, genome.id, executed=False
+                candle.ts, symbol, "veto:risk",
+                dataclasses.replace(signal, reason=f"{decision.reason} | {signal.reason}"),
+                genome.id, executed=False,
             )
             return StepResult(
                 candle.ts, candle.close, equity, "veto:risk", decision.reason,

@@ -174,3 +174,28 @@ class TestOrchestrator(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRiskVetoKeepsItsReason(unittest.TestCase):
+    def test_reason_recorded(self):
+        from crypto_agent.core.types import Signal
+        from crypto_agent.strategy import rules
+        from tests.test_overnight_fixes import gbm
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(data_dir=tmp, evolve_every_steps=0, consolidate_every_steps=0,
+                         population_size=6, elite_count=2, max_open_positions=1)
+            agent = TradingAgent(cfg)
+            try:
+                genome = agent.champion
+                candles = gbm(600, 0.01, seed=1)
+                frame = rules.compute_frame(genome, candles)
+                sig = Signal(1, 0.9, "long test", {"score": 0.9}, "uptrend_mid_vol")
+                res = agent._consider_entry(cfg.symbol, genome, frame, len(candles) - 1, sig,
+                                            10_000.0, open_positions=1)
+                self.assertEqual(res.action, "veto:risk")
+                row = agent.brain.b1._conn.execute(
+                    "SELECT reason FROM decisions WHERE action='veto:risk'").fetchone()
+                self.assertTrue(row[0].startswith("already holding 1 positions"), row[0])
+                self.assertIn("long test", row[0])
+            finally:
+                agent.close()
