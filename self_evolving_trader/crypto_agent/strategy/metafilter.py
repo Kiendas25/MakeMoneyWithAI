@@ -142,8 +142,15 @@ class MetaFilter:
 
     probability = score  # backwards-compatible name
 
+    def applies(self, features: Dict[str, float]) -> bool:
+        """A model trained only on longs has never seen a short: it passes
+        shorts through unjudged instead of scoring them out of its depth."""
+        if float(features.get("direction", 1.0)) < 0 and not self.spec.get("trained_on_shorts"):
+            return False
+        return True
+
     def allows(self, features: Dict[str, float]) -> bool:
-        return self.score(features) >= self.threshold
+        return (not self.applies(features)) or self.score(features) >= self.threshold
 
     def hook(self, round_trip: float = 0.003):
         """An ``entry_hook`` for ``backtest.simulate``."""

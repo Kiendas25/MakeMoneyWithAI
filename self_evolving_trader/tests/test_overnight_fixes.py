@@ -139,3 +139,55 @@ class ProbeEntries(unittest.TestCase):
         frame = rules.compute_frame(g, candles, min_edge=0.01)
         for i in range(frame.warmup, len(candles)):
             self.assertFalse(rules.is_probe(rules.signal_at(g, frame, i)))
+
+
+class AgentLock(unittest.TestCase):
+    def test_second_holder_refused_released_lock_reusable(self):
+        import tempfile
+        from pathlib import Path
+        from crypto_agent.agent import _AgentLock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent.lock"
+            first = _AgentLock(path).acquire()
+            with self.assertRaises(RuntimeError):
+                _AgentLock(path).acquire()
+            first.release()
+            _AgentLock(path).acquire().release()
+
+    def test_stale_file_from_a_killed_agent_does_not_block(self):
+        # A killed agent leaves its file behind with a PID that the OS may have
+        # handed to another process. Only a live OS lock may block.
+        import os
+        import tempfile
+        from pathlib import Path
+        from crypto_agent.agent import _AgentLock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent.lock"
+            path.write_text(str(os.getpid()))  # "alive" PID, but nobody holds the lock
+            _AgentLock(path).acquire().release()
+
+    def test_killed_holder_process_releases_the_lock(self):
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        from pathlib import Path
+        from crypto_agent.agent import _AgentLock
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent.lock"
+            code = ("import sys,time; sys.path.insert(0, r'%s'); from pathlib import Path; "
+                    "from crypto_agent.agent import _AgentLock; held = _AgentLock(Path(r'%s')).acquire(); "
+                    "print('held', flush=True); time.sleep(60)") % (root, path)
+            p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(p.stdout.readline().strip(), "held")
+                with self.assertRaises(RuntimeError):
+                    _AgentLock(path).acquire()
+                p.kill()
+                p.wait(10)
+                time.sleep(0.2)
+                _AgentLock(path).acquire().release()  # the kernel let go when it died
+            finally:
+                if p.poll() is None:
+                    p.kill()

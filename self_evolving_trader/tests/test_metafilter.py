@@ -102,3 +102,13 @@ class TestIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestShortsPassThrough(unittest.TestCase):
+    def test_long_only_model_does_not_judge_shorts(self):
+        mf = MetaFilter(stump_spec("vol", 1.0, -1.0, -1.0, threshold=0.0))
+        self.assertFalse(mf.allows({"direction": 1.0}))
+        self.assertTrue(mf.allows({"direction": -1.0}))
+        spec = stump_spec("vol", 1.0, -1.0, -1.0, threshold=0.0)
+        spec["trained_on_shorts"] = True
+        self.assertFalse(MetaFilter(spec).allows({"direction": -1.0}))

@@ -451,8 +451,8 @@ class TradingAgent:
             from .strategy.metafilter import entry_features
             feats = entry_features(genome, frame, i, signal,
                                    rules.round_trip_cost(self.cfg.fee_bps, self.cfg.slippage_bps))
-            expected = self.metafilter.score(feats)
-            if expected < self.metafilter.threshold:
+            expected = self.metafilter.score(feats) if self.metafilter.applies(feats) else None
+            if expected is not None and expected < self.metafilter.threshold:
                 self.brain.b1.record_decision(
                     candle.ts, symbol, "veto:metafilter", signal, genome.id, executed=False)
                 return StepResult(
@@ -746,26 +746,79 @@ def _fmt_ts(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts / 1000)) if ts else "----"
 
 
-def _acquire_lock(cfg: Config):
-    """Refuse to run two agents against one set of brains."""
-    path = cfg.lock_path
-    if path.exists():
+class _AgentLock:
+    """An OS-level exclusive lock on ``cfg.lock_path``.
+
+    A PID written into a file is not enough: when an agent is killed the file
+    stays behind, Windows hands that PID to some unrelated process, and the
+    agent then refuses to start "because another agent is running" - forever.
+    An OS lock (``msvcrt.locking`` / ``fcntl.flock``) is released by the
+    kernel the moment the holding process dies, however it dies. The PID is
+    still written into the file, for humans.
+    """
+
+    def __init__(self, path) -> None:
+        self.path = path
+        self.fh = None
+
+    def acquire(self) -> "_AgentLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+")
         try:
-            pid = int(path.read_text().strip() or 0)
-        except ValueError:
-            pid = 0
-        if pid and _pid_alive(pid):
-            raise RuntimeError(f"another agent is already running (pid {pid}); lock at {path}")
-    path.write_text(str(os.getpid()))
-    return path
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                fh.seek(0)
+                holder = fh.read().strip() or "?"
+            except OSError:  # Windows: the holder's locked byte cannot be read
+                holder = "?"
+            fh.close()
+            raise RuntimeError(
+                f"another agent is already running (pid {holder}); lock at {self.path}")
+        fh.seek(0)
+        fh.truncate()
+        # Byte 0 is the locked byte on Windows; the PID goes after it so
+        # writing it never touches the locked region's semantics.
+        fh.write(f" {os.getpid()}")
+        fh.flush()
+        self.fh = fh
+        return self
+
+    def release(self) -> None:
+        fh, self.fh = self.fh, None
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:  # pragma: no cover - best effort
+            pass
+        fh.close()
+        try:
+            self.path.unlink()
+        except OSError:  # pragma: no cover - another agent may have it now
+            pass
 
 
-def _release_lock(path) -> None:
-    try:
-        if path and path.exists():
-            path.unlink()
-    except OSError:  # pragma: no cover - best effort
-        pass
+def _acquire_lock(cfg: Config) -> _AgentLock:
+    """Refuse to run two agents against one set of brains."""
+    return _AgentLock(cfg.lock_path).acquire()
+
+
+def _release_lock(lock) -> None:
+    if isinstance(lock, _AgentLock):
+        lock.release()
 
 
 def _pid_alive(pid: int) -> bool:
