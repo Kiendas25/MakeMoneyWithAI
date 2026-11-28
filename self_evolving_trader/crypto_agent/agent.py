@@ -576,7 +576,11 @@ class TradingAgent:
         if self.cfg.consolidate_every_steps and steps % self.cfg.consolidate_every_steps == 0:
             written = self.brain.consolidate(self.reflector)
             lessons = [l.text for l in written]
-        if self.cfg.evolve_every_steps and steps % self.cfg.evolve_every_steps == 0:
+        # A fresh brain trades the bootstrap archetype until evolution first runs.
+        # Waiting a full interval for that (24 bars = 4 days on 4h) means days of
+        # trading a genome nobody selected, so the first generation runs at once.
+        never_evolved = self.brain.b1.last_generation() == 0
+        if self.cfg.evolve_every_steps and (steps % self.cfg.evolve_every_steps == 0 or never_evolved):
             reports = self.engine.evolve(history)
             if reports:
                 cycle.generation = reports[-1]
