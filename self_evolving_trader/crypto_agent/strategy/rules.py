@@ -37,6 +37,10 @@ class Frame:
     vol: ind.Series
     slope: ind.Series
     warmup: int
+    # Rolling mean of ``vol`` over REGIME_VOL_REF bars: the market's own recent
+    # "normal" volatility, so regime bands are relative rather than absolute.
+    vol_ref: ind.Series = None  # type: ignore[assignment]
+    slope_len: int = 20
     # Smallest move, as a fraction of price, worth opening for. Carried on the
     # frame so the live agent and the backtester cannot drift apart on it.
     min_edge: float = 0.0
@@ -61,6 +65,38 @@ def min_edge_for(cfg: Any) -> float:
     )
 
 
+# Regime thresholds are dimensionless, so one set works on 5m, 1h, 4h and 1d
+# and on BTC as well as on DOGE. Measured on ~3 years of Binance 1h/4h data for
+# BTC, SOL and DOGE: |trend strength| has a median of ~0.7 and its 70th
+# percentile at ~1.05; the volatility ratio's quartiles sit at ~0.8 and ~1.17.
+# The old absolute cut-offs (slope 0.002/bar, vol 0.012/0.035 per bar) were
+# daily-bar numbers and labelled 95% of BTC 1h bars 'range_low_vol', which
+# made every regime-conditioned gene and lesson a near-constant.
+REGIME_VOL_REF = 240
+TREND_STRENGTH = 1.0
+VOL_HIGH_RATIO = 1.2
+VOL_LOW_RATIO = 0.8
+
+
+def rolling_mean(series: Sequence[Optional[float]], length: int,
+                 min_count: int = 50) -> ind.Series:
+    """Mean of the last ``length`` non-None values, None until ``min_count``."""
+    from collections import deque
+    out: ind.Series = [None] * len(series)
+    window: deque = deque()
+    total = 0.0
+    for i, x in enumerate(series):
+        if x is None:
+            continue
+        window.append(x)
+        total += x
+        if len(window) > length:
+            total -= window.popleft()
+        if len(window) >= min(length, min_count):
+            out[i] = total / len(window)
+    return out
+
+
 def compute_frame(genome: Genome, candles: Sequence[Candle],
                   min_edge: float = 0.0) -> Frame:
     closes = [c.close for c in candles]
@@ -75,6 +111,7 @@ def compute_frame(genome: Genome, candles: Sequence[Candle],
         int(g["slope_len"]),
         35,  # MACD's own seeding
     ) + 1
+    vol = ind.realized_vol(closes, int(g["vol_len"]))
     return Frame(
         candles=candles,
         ema_fast=ind.ema(closes, int(g["ema_fast"])),
@@ -84,10 +121,12 @@ def compute_frame(genome: Genome, candles: Sequence[Candle],
         macd=ind.macd_hist(closes),
         donchian=ind.donchian_position(candles, int(g["breakout_len"])),
         bb_z=ind.bollinger_z(closes, int(g["bb_len"])),
-        vol=ind.realized_vol(closes, int(g["vol_len"])),
+        vol=vol,
         slope=ind.slope(closes, int(g["slope_len"])),
         warmup=warmup,
         min_edge=min_edge,
+        vol_ref=rolling_mean(vol, REGIME_VOL_REF),
+        slope_len=int(g["slope_len"]),
     )
 
 
@@ -96,17 +135,23 @@ def regime_at(frame: Frame, i: int) -> str:
     has to be stable and few-valued rather than precise."""
     slope = frame.slope[i]
     vol = frame.vol[i]
-    if slope is None or vol is None:
+    ref = frame.vol_ref[i] if frame.vol_ref is not None else None
+    if slope is None or vol is None or not ref or vol <= 0:
         return "unknown"
-    if slope > 0.002:
+    # Drift over the slope window measured against the noise over that same
+    # window: a t-statistic-like number that means the same thing whatever
+    # the bar size.
+    strength = slope * math.sqrt(max(1, frame.slope_len)) / vol
+    if strength > TREND_STRENGTH:
         trend = "uptrend"
-    elif slope < -0.002:
+    elif strength < -TREND_STRENGTH:
         trend = "downtrend"
     else:
         trend = "range"
-    if vol > 0.035:
+    ratio = vol / ref
+    if ratio > VOL_HIGH_RATIO:
         vol_band = "high_vol"
-    elif vol < 0.012:
+    elif ratio < VOL_LOW_RATIO:
         vol_band = "low_vol"
     else:
         vol_band = "mid_vol"
