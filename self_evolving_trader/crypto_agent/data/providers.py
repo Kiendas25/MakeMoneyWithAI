@@ -146,6 +146,15 @@ class BinancePublicProvider:
         out.sort(key=lambda c: c.ts)
         return _dedupe(out)[-limit:]
 
+    def latest_price(self, symbol: str) -> Optional[float]:
+        """Last traded price from the public ticker (one tiny request)."""
+        pair = self.to_exchange_symbol(symbol)
+        data = self._get(f"https://api.binance.com/api/v3/ticker/price?symbol={pair}")
+        try:
+            return float(data["price"])  # type: ignore[index]
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def _get(self, url: str) -> List[list]:
         last_error: Optional[Exception] = None
         for attempt in range(self.retries):
@@ -182,6 +191,11 @@ class CcxtProvider:
         if not hasattr(ccxt, exchange_id):
             raise ValueError(f"ccxt has no exchange {exchange_id!r}")
         self.exchange = getattr(ccxt, exchange_id)({"enableRateLimit": True, **(params or {})})
+
+    def latest_price(self, symbol: str) -> Optional[float]:
+        ticker = self.exchange.fetch_ticker(symbol)
+        price = ticker.get("last") or ticker.get("close")
+        return float(price) if price else None
 
     def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int) -> List[Candle]:
         step = timeframe_ms(timeframe)

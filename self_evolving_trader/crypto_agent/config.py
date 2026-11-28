@@ -35,6 +35,14 @@ class Config:
     # --- runtime ---
     mode: str = "paper"  # paper | live
     poll_seconds: float = 60.0
+    # Between bar closes, watch the live price of open positions every poll and
+    # exit as soon as a stop or target is crossed. Without it a 1h agent finds
+    # out about a stop up to an hour late and sells at whatever price is left.
+    intrabar_guard: bool = True
+    # Paper only: when the kill switch trips, liquidate the paper book, restore
+    # start_cash and keep going, counting each bust. Lessons are kept, so the
+    # agent learns from the blow-up instead of stopping. Refused in live mode.
+    paper_auto_reset: bool = False
     data_dir: str = "./agent_data"
     seed: int = 7
     log_level: str = "INFO"
@@ -186,6 +194,8 @@ class Config:
             raise ValueError("max_position_pct must be in (0, 1]")
         if not 0 < self.max_drawdown_pct <= 1.0:
             raise ValueError("max_drawdown_pct must be in (0, 1]")
+        if self.paper_auto_reset and self.mode == "live":
+            raise ValueError("paper_auto_reset is paper-only; a live agent must stay halted")
         if self.population_size < 4:
             raise ValueError("population_size must be >= 4")
         if self.elite_count >= self.population_size:

@@ -192,12 +192,18 @@ class TradingAgent:
 
         newest_ts = max(candles[-1].ts for candles in history.values())
         self.risk.observe_equity(equity, newest_ts)
+        reset = self._maybe_paper_reset(prices, newest_ts)
+        if reset is not None:
+            return reset
         positions = self.brain.b1.load_positions()
         exposure = sum(abs(p.qty) * prices.get(sym, p.entry_price)
                        for sym, p in positions.items())
         self.brain.b1.record_equity(newest_ts, equity, self.broker.cash, exposure)
 
         if self.brain.b1.get_state(LAST_BAR_KEY) == newest_ts:
+            guarded = self._intrabar_guard(now, prices) if self.cfg.intrabar_guard else []
+            if guarded:
+                return CycleResult(newest_ts, self.broker.equity(prices), guarded)
             return CycleResult(newest_ts, equity, [StepResult(
                 newest_ts, prices.get(self.cfg.symbol, 0.0), equity, "waiting",
                 "no new closed bar yet", symbol=self.cfg.symbol)])
@@ -260,9 +266,21 @@ class TradingAgent:
                 signal=signal,
             )
 
-        exit_price = rules.exit_price_for(reason, position, candle)
+        # The agent exits with a market order placed after the bar has closed,
+        # so the price it can actually get is the close - not the stop or the
+        # target level the bar happened to touch on the way. Filling paper
+        # exits at the level made paper results look better than live ones
+        # could be. The intrabar guard is what catches levels in time.
+        return self._close_position(symbol, position, genome, reason, candle.close,
+                                    candle.ts, signal, prices)
+
+    def _close_position(
+        self, symbol: str, position: Position, genome: Genome, reason: str,
+        exit_price: float, ts: int, signal: Signal,
+        prices: Optional[Dict[str, float]] = None,
+    ) -> StepResult:
         side = "sell" if position.qty > 0 else "buy"
-        fill = self.broker.market_order(side, abs(position.qty), exit_price, candle.ts, symbol)
+        fill = self.broker.market_order(side, abs(position.qty), exit_price, ts, symbol)
         closed_qty = abs(getattr(fill, "qty", abs(position.qty)) or 0.0) or abs(position.qty)
         closed_qty = min(closed_qty, abs(position.qty))
         signed_closed = closed_qty * (1 if position.qty > 0 else -1)
@@ -275,7 +293,7 @@ class TradingAgent:
             qty=closed_qty,
             entry_ts=position.entry_ts,
             entry_price=position.entry_price,
-            exit_ts=candle.ts,
+            exit_ts=ts,
             exit_price=fill.price,
             pnl=pnl,
             pnl_pct=pnl / entry_notional if entry_notional else 0.0,
@@ -301,20 +319,103 @@ class TradingAgent:
         else:
             self.brain.b1.save_position(symbol, None)
         marks = dict(prices or {})
-        marks[symbol] = candle.close
+        marks[symbol] = exit_price
         equity_after = self.broker.equity(marks)
         self.risk.on_trade_closed(trade, equity_after)
         self.brain.b1.record_decision(
-            candle.ts, symbol, f"close:{reason}", signal, genome.id, executed=True
+            ts, symbol, f"close:{reason}", signal, genome.id, executed=True
         )
         return StepResult(
-            candle.ts, candle.close, equity_after, f"close:{reason}",
+            ts, exit_price, equity_after, f"close:{reason}",
             f"closed {trade.side} at {fill.price:,.2f} for {trade.pnl_pct * 100:+.2f}% "
             f"({trade.pnl:+,.2f})",
             symbol=symbol,
             signal=signal,
             trade=trade,
         )
+
+    # ------------------------------------------------------------------
+    def _maybe_paper_reset(self, prices: Dict[str, float], ts: int) -> Optional["CycleResult"]:
+        """Paper-only bust-and-restart, so a $100 experiment keeps learning.
+
+        Every bust is counted in Brain 1 (``paper.resets``) and logged, so a
+        reset can never hide a loss: the dashboard and reports show how many
+        times the book blew up.
+        """
+        if (self.cfg.mode != "paper" or not self.cfg.paper_auto_reset
+                or not self.risk.halted):
+            return None
+        reason = self.risk.state.get("halt_reason", "")
+        results: List[StepResult] = []
+        for symbol, position in self.brain.b1.load_positions().items():
+            price = prices.get(symbol, position.entry_price)
+            signal = Signal(0, 0.0, "paper reset after kill switch", {}, position.regime)
+            results.append(self._close_position(
+                symbol, position, self._genome_for_position(position), "paper_reset",
+                price, ts, signal, prices))
+        busted_at = self.broker.equity(prices)
+        self.broker.reset()
+        resets = int(self.brain.b1.get_state("paper.resets", 0) or 0) + 1
+        self.brain.b1.set_state("paper.resets", resets)
+        history = list(self.brain.b1.get_state("paper.reset_log", []) or [])
+        history.append({"ts": ts, "equity": round(busted_at, 4), "reason": reason})
+        self.brain.b1.set_state("paper.reset_log", history[-200:])
+        self.brain.b1.log_event(
+            "paper_reset",
+            f"paper bust #{resets}: equity {busted_at:,.2f} after '{reason}'; "
+            f"book reset to {self.cfg.start_cash:,.2f}",
+            {"resets": resets, "equity": busted_at}, level="WARNING")
+        self.brain.b1.record_equity(ts, self.broker.cash, self.broker.cash, 0.0)
+        self.risk.resume()
+        results.append(StepResult(ts, 0.0, self.broker.cash, "paper_reset",
+                                  f"bust #{resets} at {busted_at:,.2f}; reset to "
+                                  f"{self.cfg.start_cash:,.2f}", symbol=self.cfg.symbol))
+        return CycleResult(ts, self.broker.cash, results)
+
+    def latest_price(self, symbol: str) -> Optional[float]:
+        """Last traded price, if the data source has a live quote.
+
+        Synthetic data has no "now" between bars, so the guard stays idle
+        there rather than inventing a price.
+        """
+        source = getattr(self.provider, "inner", self.provider)
+        quote = getattr(source, "latest_price", None)
+        if quote is None:
+            return None
+        return quote(symbol)
+
+    def _intrabar_guard(self, now: int, prices: Dict[str, float]) -> List[StepResult]:
+        """Between bar closes, exit any position whose stop or target the live
+        price has crossed, at that live price."""
+        results: List[StepResult] = []
+        for symbol, position in self.brain.b1.load_positions().items():
+            try:
+                price = self.latest_price(symbol)
+            except Exception as exc:  # a missing quote must not stop the loop
+                log.warning("intrabar guard: no price for %s: %s", symbol, exc)
+                continue
+            if not price or price <= 0:
+                continue
+            long = position.qty > 0
+            reason = None
+            if position.stop is not None and (price <= position.stop if long else price >= position.stop):
+                locked = position.stop > position.entry_price if long else position.stop < position.entry_price
+                reason = "trailing_stop" if locked else "stop_loss"
+            elif position.take_profit is not None and (
+                    price >= position.take_profit if long else price <= position.take_profit):
+                reason = "take_profit"
+            if not reason:
+                continue
+            genome = self._genome_for_position(position)
+            marks = dict(prices)
+            marks[symbol] = price
+            signal = Signal(0, 0.0, f"intrabar guard: {reason} at {price:,.2f}", {},
+                            position.regime)
+            self.brain.b1.log_event("intrabar_exit", f"{symbol}: {reason} at {price:,.2f}",
+                                    {"stop": position.stop, "target": position.take_profit})
+            results.append(self._close_position(symbol, position, genome, reason, price,
+                                                now, signal, marks))
+        return results
 
     # ------------------------------------------------------------------
     def _consider_entry(
