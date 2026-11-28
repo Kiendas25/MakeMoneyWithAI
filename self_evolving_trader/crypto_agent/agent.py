@@ -97,6 +97,10 @@ class TradingAgent:
         self.reflector = make_reflector(cfg)
         from .strategy.metafilter import from_config as _metafilter
         self.metafilter = _metafilter(cfg)
+        self.radar = None
+        if cfg.radar_enabled:
+            from .radar import Radar
+            self.radar = Radar(cfg, self.brain.b1)
         self._stop = False
         self._champion: Optional[Genome] = None
         # Only a trading agent records what it booted with. An inspection
@@ -193,6 +197,11 @@ class TradingAgent:
                 now, 0.0, equity, "no_data", "no market data available", symbol=self.cfg.symbol)])
 
         newest_ts = max(candles[-1].ts for candles in history.values())
+        if self.radar is not None:
+            try:
+                self.radar.refresh()
+            except Exception as exc:  # the radar must never stop trading decisions
+                log.warning("radar refresh failed: %s", exc)
         self.risk.observe_equity(equity, newest_ts)
         reset = self._maybe_paper_reset(prices, newest_ts)
         if reset is not None:
@@ -448,6 +457,16 @@ class TradingAgent:
                     f"< {self.metafilter.threshold * 100:+.3f}% ({signal.reason})",
                     symbol=symbol, signal=signal)
 
+        radar_mult = 1.0
+        if self.radar is not None:
+            view = self.radar.assess()
+            if view.block:
+                self.brain.b1.record_decision(
+                    candle.ts, symbol, "veto:radar", signal, genome.id, executed=False)
+                return StepResult(candle.ts, candle.close, equity, "veto:radar",
+                                  f"radar: {view.block}", symbol=symbol, signal=signal)
+            radar_mult = view.size_mult
+
         bias = self.brain.advice(symbol, signal)
         if bias.vetoes(signal.direction):
             self.brain.b1.record_decision(
@@ -469,7 +488,7 @@ class TradingAgent:
             stop=stop,
             signal=signal,
             risk_scale=float(genome.genes["risk_scale"]),
-            size_mult=bias.size_mult,
+            size_mult=bias.size_mult * radar_mult,
             now_ms=candle.ts,
             symbol=symbol,
             open_positions=open_positions,

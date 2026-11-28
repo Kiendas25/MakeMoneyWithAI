@@ -55,6 +55,13 @@ class Config:
     # When set, the same filter gates entries in the live loop *and* inside
     # every backtest evolution runs, so genomes are bred to work with it.
     metafilter_path: str = ""
+    # Event & news radar (crypto_agent/radar.py). Off by default.
+    radar_enabled: bool = False
+    radar_pre_minutes: float = 30.0   # no new entries this long before a high-impact event
+    radar_post_minutes: float = 60.0  # ... and this long after it
+    radar_countries: str = "USD"      # calendar currencies that matter for crypto
+    radar_news_window_minutes: float = 60.0
+    news_model_path: str = ""         # trained headline model; empty = calendar only
     data_dir: str = "./agent_data"
     seed: int = 7
     log_level: str = "INFO"
