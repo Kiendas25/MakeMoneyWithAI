@@ -49,6 +49,10 @@ class SniperConfig:
     learn_window_h: float = 24.0
     bust_pct: float = 0.10         # paper reset when equity falls below 10 % of start
     seed: int = 101
+    # "solana": decode pump.fun's own events from a Solana RPC websocket (free,
+    # every trade); "pumpportal": PumpPortal's stream (trades need a funded key).
+    feed: str = "solana"
+    rpc_ws: str = "wss://api.mainnet-beta.solana.com"
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "SniperConfig":

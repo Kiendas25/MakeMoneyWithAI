@@ -2,10 +2,12 @@
 
     python -m crypto_agent.memecoin --dir <agent folder>
 
-Reads ``<dir>/config.json`` (``SniperConfig`` fields), keeps its brain in
-``<dir>/data``, and streams new coins and their trades from PumpPortal's free
-data websocket (wss://pumpportal.fun/api/data). Paper only: it never signs or
-sends a transaction. Needs ``pip install websockets``.
+Reads ``<dir>/config.json`` (``SniperConfig`` fields) and keeps its brain in
+``<dir>/data``. By default it decodes pump.fun's own launch and trade events
+from a public Solana RPC websocket (``feed: "solana"``, free); ``feed:
+"pumpportal"`` uses PumpPortal instead (trade streams there need a funded API
+key). Paper only: it never signs or sends a transaction.
+Needs ``pip install websockets``.
 """
 from __future__ import annotations
 
@@ -46,12 +48,35 @@ async def _ticker(engine: SniperEngine, ws) -> None:
     while True:
         await asyncio.sleep(1.0)
         dropped = engine.tick(now_ms())
-        if dropped:
+        if dropped and ws is not None:
             await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": dropped}))
         if time.time() - engine.last_learn >= engine.cfg.learn_every_s:
             report = await loop.run_in_executor(None, engine.maybe_learn, now_ms())
             log.info("learner: %s", {k: report.get(k) for k in ("promoted", "traces", "skipped")}
                      if report else None)
+
+
+async def _run_solana(engine: SniperEngine, websockets) -> None:
+    from .solana_feed import messages_from_notification, subscribe_request
+
+    async with websockets.connect(engine.cfg.rpc_ws, ping_interval=20, max_size=2 ** 23) as ws:
+        await ws.send(json.dumps(subscribe_request()))
+        engine.b1.log_event("start", f"pump sniper connected to {engine.cfg.rpc_ws}; "
+                            f"rules {engine.params.id}; {len(engine.held)} positions carried over")
+        ticker = asyncio.create_task(_ticker(engine, None))
+        try:
+            async for raw in ws:
+                try:
+                    note = json.loads(raw)
+                except ValueError:
+                    continue
+                if note.get("method") != "logsNotification":
+                    continue
+                t = now_ms()
+                for msg in messages_from_notification(note):
+                    engine.on_event(msg, t)
+        finally:
+            ticker.cancel()
 
 
 async def run(engine: SniperEngine) -> None:
@@ -61,6 +86,10 @@ async def run(engine: SniperEngine) -> None:
     backoff = 2.0
     while True:
         try:
+            if engine.cfg.feed == "solana":
+                await _run_solana(engine, websockets)
+                await asyncio.sleep(2)   # closed cleanly by the server: reconnect, gently
+                continue
             async with websockets.connect(URL, ping_interval=20, max_size=2 ** 22) as ws:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
                 held = engine.held_mints()

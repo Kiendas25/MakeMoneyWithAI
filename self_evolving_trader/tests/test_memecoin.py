@@ -180,3 +180,54 @@ class TestLearner(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSolanaFeed(unittest.TestCase):
+    def setUp(self):
+        import base64, struct
+        from crypto_agent.memecoin import solana_feed as sf
+        self.sf, self.b64, self.struct = sf, base64.b64encode, struct
+        self.mint, self.user = bytes(range(32)), bytes([7] * 32)
+
+    def trade(self, buy=True, vsol=31.5):
+        s = self.struct
+        return (self.sf.TRADE_DISC + self.mint + s.pack("<QQ", 1_500_000_000, 2_000_000_000)
+                + bytes([1 if buy else 0]) + self.user + s.pack("<qQQ", 1795925487, int(vsol * 1e9),
+                                                                 int(1_000_000_000 * 1e6)) + b"\0" * 64)
+
+    def create(self):
+        s = self.struct
+        def st(x):
+            b = x.encode()
+            return s.pack("<I", len(b)) + b
+        return (self.sf.CREATE_DISC + st("Top G") + st("TPG") + st("https://ipfs/x")
+                + self.mint + bytes([9] * 32) + self.user + b"\0" * 40)
+
+    def note(self, payloads, err=None):
+        return {"method": "logsNotification", "params": {"result": {"value": {
+            "err": err, "logs": ["Program log: Instruction: Buy"]
+            + ["Program data: " + self.b64(p).decode() for p in payloads]}}}}
+
+    def test_decodes_create_then_trade_in_pumpportal_shape(self):
+        msgs = self.sf.messages_from_notification(self.note([self.trade(), self.create()]))
+        self.assertEqual([m["txType"] for m in msgs], ["create", "buy"])
+        c, t = msgs
+        self.assertEqual(c["symbol"], "TPG")
+        self.assertEqual(c["mint"], t["mint"])
+        self.assertEqual(c["traderPublicKey"], self.sf.b58encode(self.user))
+        self.assertAlmostEqual(t["solAmount"], 1.5)
+        self.assertAlmostEqual(t["vSolInBondingCurve"], 31.5)
+        self.assertAlmostEqual(t["vTokensInBondingCurve"], 1e9)
+        self.assertIsNotNone(parse_event(t, 0))
+
+    def test_failed_transactions_and_garbage_are_skipped(self):
+        self.assertEqual(self.sf.messages_from_notification(self.note([self.trade()], err={"x": 1})), [])
+        self.assertEqual(self.sf.messages_from_notification(self.note([b"junk", self.trade(vsol=0)])), [])
+        bad = {"method": "logsNotification", "params": {"result": {"value": {
+            "err": None, "logs": ["Program data: !!!notbase64", 5, None]}}}}
+        self.assertEqual(self.sf.messages_from_notification(bad), [])
+        self.assertEqual(self.sf.messages_from_notification({}), [])
+        self.assertIsNone(self.sf.decode_event(self.sf.TRADE_DISC + b"\0" * 10))
+
+    def test_b58_known_value(self):
+        self.assertEqual(self.sf.b58encode(b"\0\0\x01"), "112")
