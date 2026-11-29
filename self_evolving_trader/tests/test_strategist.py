@@ -112,6 +112,23 @@ class TestRunOnce(unittest.TestCase):
         self.assertEqual(st.main(["--runs", str(self.root / "nope"), "--once"]), 2)
 
 
+class TestDropMerge(unittest.TestCase):
+    def test_unabsorbed_batch_is_kept(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            d = _agent(root, "1h", {"min_trades_for_promotion": 0, "min_generalisation": -100.0,
+                                    "max_drawdown_pct": 1.0}, with_champion=False)
+            drop = d / "data" / st.DROP_FILE
+            drop.write_text(json.dumps([{"from": "strategist", "genome_id": "old", "genes": {},
+                                         "oos_fitness": 99.0}]))
+            r = st.run_once(root, candidates=90, test_per_agent=9, seed=2, max_send=2)
+            if not r["agents"]["1h"]["sent"]:
+                self.skipTest("nothing passed on synthetic data")
+            ids = [p["genome_id"] for p in json.loads(drop.read_text())]
+            self.assertIn("old", ids)
+            self.assertLessEqual(len(ids), 4)
+
+
 class TestMissionControl(unittest.TestCase):
     def test_panel_state_has_no_candidate_rows(self):
         from crypto_agent.mission_control import strategist_state

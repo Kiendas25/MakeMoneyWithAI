@@ -219,9 +219,17 @@ def run_once(root: Path, candidates: int = 600, test_per_agent: int = 36,
         passed = sorted(passed, key=lambda p: -p["oos_fitness"])[:max_send]
         if passed:
             sent[name] = (sent.get(name, []) + [p["genome_id"] for p in passed])[-500:]
-            tmp = root / name / "data" / (DROP_FILE + ".tmp")
-            tmp.write_text(json.dumps(passed, indent=1), encoding="utf-8")
-            tmp.replace(root / name / "data" / DROP_FILE)
+            drop = root / name / "data" / DROP_FILE
+            try:  # a batch the agent has not absorbed yet is merged, never overwritten
+                waiting = json.loads(drop.read_text(encoding="utf-8")) if drop.exists() else []
+            except (OSError, ValueError):
+                waiting = []
+            ids = {p["genome_id"] for p in passed}
+            merged = passed + [w for w in waiting if isinstance(w, dict) and w.get("genome_id") not in ids]
+            merged = sorted(merged, key=lambda p: -float(p.get("oos_fitness", 0)))[:max_send * 2]
+            tmp = drop.with_name(DROP_FILE + ".tmp")
+            tmp.write_text(json.dumps(merged, indent=1), encoding="utf-8")
+            tmp.replace(drop)
         champ_id = info["champion"][0] if info["champion"] else None
         report["agents"][name] = {
             "sent_total": len(sent.get(name, [])),
