@@ -101,6 +101,7 @@ def read_agent(folder: Path) -> Dict[str, Any]:
             t["agent"] = folder.name
             t["timeframe"] = tf
         why_not = why_not_trading(conn)
+        champions = champion_track_record(conn, trades)
         champ = conn.execute("""SELECT id, genes, oos_fitness, fitness FROM genomes
                                 WHERE status='champion' ORDER BY created_at DESC LIMIT 1""").fetchone()
         champion = None
@@ -111,7 +112,8 @@ def read_agent(folder: Path) -> Dict[str, Any]:
     finally:
         conn.close()
     return {"name": folder.name, "timeframe": tf, "cfg": cfg, "trades": trades,
-            "champion": champion, "round_trip": round_trip(cfg), "why_not": why_not}
+            "champion": champion, "round_trip": round_trip(cfg), "why_not": why_not,
+            "champions": champions}
 
 
 # ---------------------------------------------------------------- why not trading
@@ -177,6 +179,51 @@ def why_not_trading(conn: sqlite3.Connection, window: int = 1000) -> List[List[A
     total = sum(counts.values())
     return [[k, round(v / total, 3), v] for k, v in
             sorted(counts.items(), key=lambda kv: -kv[1])] if total else []
+
+
+# ---------------------------------------------------------------- does evolution hold up live?
+LIVE_CHECK_MIN = 10   # live trades a champion needs before its record counts
+
+
+def champion_track_record(conn: sqlite3.Connection, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every champion (current and retired) next to what it did with real fills.
+
+    The promotion gate scores candidates on a hold-out window, but the best of
+    many candidates on the same window is partly luck. Live trades are the
+    only fully out-of-sample verdict, so each champion's hold-out score is set
+    beside its live result.
+    """
+    rows = conn.execute("""SELECT id, generation, oos_fitness, status, created_at FROM genomes
+                           WHERE status IN ('champion','retired') ORDER BY created_at""").fetchall()
+    by_genome: Dict[str, List[float]] = defaultdict(list)
+    for t in trades:
+        by_genome[t["genome_id"]].append(t["pnl_pct"])
+    out = []
+    for r in rows:
+        pnl = by_genome.get(r[0], [])
+        out.append({"id": r[0], "generation": r[1], "oos": r[2], "status": r[3], "since": r[4],
+                    "live_n": len(pnl),
+                    "live_avg_pct": round(sum(pnl) / len(pnl) * 100, 3) if pnl else None,
+                    "live_win_rate": round(sum(p > 0 for p in pnl) / len(pnl), 3) if pnl else None})
+    return out
+
+
+def evolution_verdict(agents: List[Dict[str, Any]]) -> Dict[str, Any]:
+    judged = [c for a in agents for c in a["champions"]
+              if c["live_n"] >= LIVE_CHECK_MIN and (c["oos"] or 0) > 0]
+    held = [c for c in judged if c["live_avg_pct"] > 0]
+    pending = sum(1 for a in agents for c in a["champions"]
+                  if 0 < c["live_n"] < LIVE_CHECK_MIN or (c["status"] == "champion" and c["live_n"] == 0))
+    if not judged:
+        text = (f"Ainda nenhum campeão tem {LIVE_CHECK_MIN} trades reais fechadas; "
+                f"{pending} à espera de prova em live.")
+    elif len(held) * 2 >= len(judged):
+        text = (f"{len(held)} de {len(judged)} campeões com nota positiva também ganham em live: "
+                "a evolução está a escolher bem.")
+    else:
+        text = (f"Só {len(held)} de {len(judged)} campeões com nota positiva ganham em live: "
+                "a nota do teste está a enganar (sobreajuste); a escolha de campeões precisa de ser mais exigente.")
+    return {"judged": len(judged), "held_live": len(held), "pending": pending, "text": text}
 
 
 # ---------------------------------------------------------------- diagnosis
@@ -399,6 +446,8 @@ def run_once(root: Path, share: bool = True, now: Optional[float] = None) -> Dic
         "gave_back": _gave_back(losers),
         "winners_capture": _capture(winners),
         "advice": advice(trades, loss_diag, by_tf, by_side_regime),
+        "evolution": evolution_verdict(agents),
+        "champions": {a["name"]: a["champions"][-4:] for a in agents},
         "recent": [{k: t.get(k) for k in ("agent", "symbol", "side", "pnl_pct", "mfe", "reason_close",
                                           "diagnosis", "exit_ts", "regime")}
                    for t in sorted(trades, key=lambda t: -t["exit_ts"])[:15]],
@@ -444,6 +493,12 @@ def render_md(r: Dict[str, Any]) -> str:
     lines.append(f"**Trades fechadas (todos os agentes):** {t.get('n', 0)}"
                  + (f" · acerto {t['win_rate']:.0%} · média {t['avg_pct']:+.3f}%/trade" if t.get("n") else ""))
     lines += ["", "## Conselhos", *[f"- {a['text']} _(base: {a['n']} trades)_" for a in r["advice"]]]
+    lines += ["", "## A evolução confirma-se em live?", f"- {r['evolution']['text']}"]
+    for name, champs in r["champions"].items():
+        for c in champs:
+            live = (f"{c['live_n']} trades, {c['live_avg_pct']:+.3f}%/trade" if c["live_n"] else "sem trades fechadas")
+            oos = f"{c['oos']:+.3f}" if c["oos"] is not None else "?"
+            lines.append(f"  - {name} {c['id'][:8]} (ger. {c['generation']}, {c['status']}): nota {oos} → live: {live}")
     if r["why_losing"]:
         lines += ["", "## Porque perde", *[f"- {k}: {v:.0%}" for k, v in r["why_losing"].items()]]
     if r["why_winning"]:

@@ -93,6 +93,8 @@
       <div><h2>Porque ganha</h2><div id="o-win"></div></div>
       <div><h2>Por timeframe</h2><div id="o-tf"></div></div>
     </div>
+    <h2 style="margin-top:14px">A evolução confirma-se em live?</h2>
+    <div id="o-evo"></div>
     <h2 style="margin-top:14px">Diagnóstico das últimas trades (todos os agentes)</h2>
     <div id="o-recent" class="list"></div>
   </section>
@@ -179,6 +181,8 @@ function renderOrch(o){
     + (t.n?` · acerto ${(t.win_rate*100).toFixed(0)}% · média ${pct(t.avg_pct/100,3)}`:"")
     + (o.winners_capture!=null?` · ganhos guardam ${(o.winners_capture*100).toFixed(0)}% do melhor momento`:"");
   $("o-advice").innerHTML=(o.advice||[]).map(a=>`<div>${esc(a.text)} <span class="mute">(base: ${a.n} trades)</span></div>`).join("");
+  const ev=o.evolution; const ch=o.champions||{};
+  $("o-evo").innerHTML=(ev?`<div style="margin-bottom:6px">${esc(ev.text)}</div>`:"")+Object.entries(ch).map(([n,cs])=>cs.slice(-1).map(c=>`<div><b>${esc(n)}</b> <span class="mute">campeão ger. ${c.generation} · nota ${c.oos==null?"?":(+c.oos).toFixed(2)}</span> → live: ${c.live_n?`${c.live_n} trades <span class="${cls(c.live_avg_pct)}">${pct(c.live_avg_pct/100,3)}</span>`:'<span class="mute">sem trades fechadas</span>'}</div>`).join("")).join("");
   $("o-lose").innerHTML=bars(o.why_losing); $("o-win").innerHTML=bars(o.why_winning);
   const tf=Object.entries(o.by_timeframe||{});
   $("o-tf").innerHTML=tf.map(([k,v])=>`<div>${esc(k)} <span class="mute">${v.n} trades</span> <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("")||'<div class="mute">sem dados</div>';

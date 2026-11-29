@@ -154,3 +154,36 @@ class TestOrchestratorCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(main(["--runs", str(Path(tmp) / "nope"), "--once"]), 2)
             self.assertEqual(main(["--runs", tmp, "--once"]), 0)       # empty folder is fine
+
+
+class TestPaperRescale(unittest.TestCase):
+    def test_book_scales_and_agent_reads_it(self):
+        from crypto_agent.paper_rescale import rescale
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(tmp, start_cash=100.0, min_notional=1.0)
+            agent = TradingAgent(cfg)
+            now = first_ts(cfg.seed) + 400 * STEP_MS
+            agent.cycle(now_ms=now)
+            price = agent.brain.b1.load_candles("ETH/USDT", "1h", 1)[-1].close
+            qty = 20.0 / price
+            agent.broker.market_order("buy", qty, price, now, "ETH/USDT")
+            agent.brain.b1.save_position("ETH/USDT", Position(
+                symbol="ETH/USDT", qty=qty, entry_price=price, entry_ts=now,
+                stop=price * 0.5, take_profit=price * 2, genome_id="g", regime="x"))
+            eq_before = agent.broker.equity({"ETH/USDT": price})
+            held_before = agent.broker.holdings["ETH/USDT"]
+            agent.close()
+
+            db = Path(tmp) / "brain1_episodic.sqlite3"
+            self.assertIn("x10", rescale(db, 100, 1000))
+            self.assertIn("nothing done", rescale(db, 100, 1000))      # idempotent
+
+            agent = TradingAgent(make_config(tmp, start_cash=1000.0, min_notional=1.0))
+            try:
+                self.assertAlmostEqual(agent.broker.equity({"ETH/USDT": price}), eq_before * 10, places=6)
+                self.assertAlmostEqual(agent.brain.b1.load_positions()["ETH/USDT"].qty, qty * 10)
+                self.assertAlmostEqual(agent.broker.holdings["ETH/USDT"], held_before * 10)
+                self.assertAlmostEqual(agent.risk.state["peak_equity"] / 10, 100.0, delta=1.0)
+                self.assertFalse(agent.risk.halted)
+            finally:
+                agent.close()

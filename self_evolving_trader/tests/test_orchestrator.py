@@ -199,3 +199,27 @@ class TestRiskVetoKeepsItsReason(unittest.TestCase):
                 self.assertIn("long test", row[0])
             finally:
                 agent.close()
+
+
+class TestChampionTrackRecord(unittest.TestCase):
+    def test_live_record_next_to_hold_out(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            _make_agent(root, "1h", [("long", 0.02, "take_profit", 102.5, 99.5)] * 3, champion_oos=0.5)
+            r = orch.run_once(root)
+            champs = r["champions"]["1h"]
+            self.assertEqual(len(champs), 1)
+            self.assertEqual(champs[0]["live_n"], 0)     # trades in the fixture belong to genome "g1"
+            self.assertIn("Ainda nenhum campeão", r["evolution"]["text"])
+        finally:
+            tmp.cleanup()
+
+    def test_verdict_flags_overfitting(self):
+        mk = lambda avg: {"champions": [{"id": "x", "generation": 3, "oos": 0.4, "status": "retired",
+                                         "since": 0, "live_n": 12, "live_avg_pct": avg, "live_win_rate": 0.4}]}
+        bad = orch.evolution_verdict([mk(-0.2), mk(-0.1), mk(0.3)])
+        self.assertEqual((bad["judged"], bad["held_live"]), (3, 1))
+        self.assertIn("sobreajuste", bad["text"])
+        good = orch.evolution_verdict([mk(0.2), mk(0.1)])
+        self.assertIn("a escolher bem", good["text"])
