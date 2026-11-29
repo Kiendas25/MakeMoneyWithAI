@@ -95,6 +95,8 @@
     </div>
     <h2 style="margin-top:14px">A evolução confirma-se em live?</h2>
     <div id="o-evo"></div>
+    <h2 style="margin-top:14px">Estratega (inventa estratégias novas) <span class="mute" id="s-upd" style="text-transform:none"></span></h2>
+    <div id="s-list" class="list" style="max-height:none"></div>
     <h2 style="margin-top:14px">Diagnóstico das últimas trades (todos os agentes)</h2>
     <div id="o-recent" class="list"></div>
   </section>
@@ -189,9 +191,19 @@ function renderOrch(o){
   $("o-tf").innerHTML=md+tf.map(([k,v])=>`<div>${esc(k)} <span class="mute">${v.n} trades</span> <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("")||'<div class="mute">sem dados</div>';
   $("o-recent").innerHTML=(o.recent||[]).map(r=>`<div><time>${tm(r.exit_ts)}</time><b>${esc(r.agent)}</b> ${esc(r.symbol)} ${esc(r.side)} <span class="${cls(r.pnl_pct)}">${pct(r.pnl_pct)}</span> <span class="mute">melhor ${r.mfe==null?"–":pct(r.mfe)} · ${esc(r.reason_close)}</span> → ${esc(r.diagnosis)}</div>`).join("")||'<div class="mute">sem trades fechadas</div>';
 }
+function renderStrat(s){
+  if(!s){ $("s-list").innerHTML='<div class="mute">O estratega ainda não correu (start_strategist).</div>'; $("s-upd").textContent=""; return; }
+  $("s-upd").textContent=`última passagem ${ago(s.generated_at)} atrás · ${s.seconds}s`;
+  $("s-list").innerHTML=Object.entries(s.agents||{}).map(([n,a])=>a.skipped?`<div><b>${esc(n)}</b> <span class="mute">saltado: ${esc(a.skipped)}</span></div>`:
+    `<div><b>${esc(n)}</b> ${a.tested} novas testadas · <b class="${a.passed?"up":"mute"}">${a.passed} aprovadas</b>`
+    +(a.best?` <span class="mute">· melhor ${(+a.best.oos).toFixed(2)} vs campeão ${a.champion_bar==null?"–":(+a.champion_bar).toFixed(2)}</span>`:"")
+    +` <span class="mute">· enviadas no total ${a.sent_total||0}</span>`
+    +(a.champion_is_ours?' · <b class="up">campeão atual veio do estratega</b>':"")
+    +(a.reasons?`<div class="mute">${Object.entries(a.reasons).filter(([k])=>k!=="passou").map(([k,v])=>esc(k)+" "+v).join(" · ")}</div>`:"")+`</div>`).join("");
+}
 async function tick(){
   try{
-    const r=await fetch("/api/state",{cache:"no-store"}); last=await r.json(); render(last); renderOrch(last.orchestrator);
+    const r=await fetch("/api/state",{cache:"no-store"}); last=await r.json(); render(last); renderOrch(last.orchestrator); renderStrat(last.strategist);
     $("dot").className="dot"; $("upd").textContent="ao vivo · "+new Date().toLocaleTimeString("pt-PT");
   }catch(e){ $("dot").className="dot stale"; $("upd").textContent="sem ligação ao servidor"; }
 }

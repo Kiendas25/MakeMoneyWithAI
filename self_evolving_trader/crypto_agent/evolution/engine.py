@@ -252,25 +252,27 @@ class EvolutionEngine:
         champion. The drop file is renamed once read so each batch is absorbed
         exactly once.
         """
-        from ..orchestrator import IMMIGRANTS_FILE
-        path = self.cfg.root / IMMIGRANTS_FILE
-        if not path.exists():
-            return population
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            log.warning("ignoring unreadable %s: %s", path.name, exc)
-            payload = []
-        finally:
+        # immigrants.json comes from the orchestrator, immigrants_<who>.json from
+        # other helpers (the strategist); separate files so writers never race
+        payload: List[Any] = []
+        for path in sorted(self.cfg.root.glob("immigrants*.json")):
             try:
-                path.replace(path.with_suffix(".consumed"))
-            except OSError:
-                pass
+                batch = json.loads(path.read_text(encoding="utf-8"))
+                payload.extend(batch if isinstance(batch, list) else [])
+            except (OSError, ValueError) as exc:
+                log.warning("ignoring unreadable %s: %s", path.name, exc)
+            finally:
+                try:
+                    path.replace(path.with_suffix(".consumed"))
+                except OSError:
+                    pass
+        if not payload:
+            return population
         room = max(1, len(population) // 5)
         keep = max(self.cfg.elite_count, len(population) - room)
         have = {g.id for g in population}
         arrivals: List[Genome] = []
-        for item in payload if isinstance(payload, list) else []:
+        for item in payload:
             genes = dict(item.get("genes") or {})
             if not genes:
                 continue
@@ -288,7 +290,7 @@ class EvolutionEngine:
         population = list(population[:keep]) + arrivals + list(population[keep + len(arrivals):])
         self.save_population(population)
         self.brain.b1.log_event(
-            "immigrants", f"absorbed {len(arrivals)} champion(s) from "
+            "immigrants", f"absorbed {len(arrivals)} candidate(s) from "
             + ", ".join(sorted({g.origin.split(':', 1)[1] for g in arrivals})))
         return population
 

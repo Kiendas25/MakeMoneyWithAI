@@ -91,6 +91,22 @@ patterns with 12+ trades) into each agent's data folder; the agent absorbs them
 itself. Immigrants enter the tail of the population and must still pass that
 agent's own walk-forward gate. Nothing is re-sent until the evidence changes.
 
+**Strategist**: `python -m crypto_agent.strategist --runs <folder>` (hourly;
+`--once` for one pass) invents strategies no agent has tried. For each exchange
+agent it catalogues every genome that agent ever evaluated plus every agent's
+champion, generates a few hundred candidates (fresh random rule sets, cross-breeds
+and heavy mutations of *other* agents' champions), keeps the ~12 farthest from
+anything already tried (normalised gene distance), and scores them with the
+agent's own `evaluate` (same walk-forward, same deflation, same gates). A
+candidate is sent only if it clears enough hold-out trades, the drawdown cap,
+the generalisation check, a positive hold-out *and* the agent's champion
+re-scored on the same candles. The best 3 go into `immigrants_strategist.json`
+(a separate file, so it never races the orchestrator); the engine absorbs every
+`immigrants*.json`. Sent strategies are candidates, not champions: they still
+have to win the agent's promotion margin. Report: `_strategist/report.json`,
+`relatorio.md`, a Mission Control panel (with failure reasons per agent and
+whether the current champion came from the strategist).
+
 ## Quickstart
 
 ```bash

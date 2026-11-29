@@ -152,7 +152,17 @@ def runs_state(root: Path) -> Dict[str, Any]:
         sc = a.get("start_cash") or 0
         a["return_pct"] = ((a.get("lifetime_pnl") or 0) / sc) if sc else 0.0
     return {"generated_at": int(time.time() * 1000), "root": str(root), "agents": agents,
-            "orchestrator": orchestrator_state(root)}
+            "orchestrator": orchestrator_state(root), "strategist": strategist_state(root)}
+
+
+def strategist_state(root: Path) -> Optional[Dict[str, Any]]:
+    """The strategist's latest pass, without the per-candidate rows."""
+    try:
+        r = json.loads((root / "_strategist" / "report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    agents = {n: {k: v for k, v in a.items() if k != "results"} for n, a in (r.get("agents") or {}).items()}
+    return {"generated_at": r.get("generated_at"), "seconds": r.get("seconds"), "agents": agents}
 
 
 def orchestrator_state(root: Path) -> Optional[Dict[str, Any]]:
