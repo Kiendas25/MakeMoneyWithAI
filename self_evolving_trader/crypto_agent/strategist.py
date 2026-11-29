@@ -10,9 +10,9 @@ Each pass, for every exchange agent in the runs folder:
    (its whole ``genomes`` table), every other agent's champion, and every
    candidate this strategist already tested.
 2. **Invent**: hundreds of candidates - fresh random rule sets, wild
-   cross-breeds of other agents' champions, heavy mutations - and keep only
-   the most *novel*: the ones farthest (in normalised gene space) from
-   anything in the catalogue. The point is to explore where evolution has not
+   cross-breeds of other agents' champions, heavy mutations - drop anything
+   too close (normalised gene space) to the catalogue and keep the most
+   *novel* of each kind in equal shares. The point is to explore where evolution has not
    looked, not to re-test its neighbourhood.
 3. **Test** each on that agent's own markets and settings with the exact
    evaluation the agent's evolution uses (multi-fold walk-forward, the same
