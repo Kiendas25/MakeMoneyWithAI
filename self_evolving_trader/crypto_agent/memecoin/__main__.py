@@ -85,6 +85,7 @@ async def run(engine: SniperEngine) -> None:
     asyncio.create_task(_sol_price_loop(engine))
     backoff = 2.0
     while True:
+        started = time.time()
         try:
             if engine.cfg.feed == "solana":
                 await _run_solana(engine, websockets)
@@ -113,10 +114,20 @@ async def run(engine: SniperEngine) -> None:
                 finally:
                     ticker.cancel()
         except Exception as exc:
+            backoff = next_backoff(backoff, time.time() - started)
             log.warning("feed dropped (%s); reconnecting in %.0fs", exc, backoff)
             engine.b1.log_event("feed_error", f"{exc}", level="WARNING")
             await asyncio.sleep(backoff)
-            backoff = min(60.0, backoff * 2)
+
+
+def next_backoff(previous: float, alive_s: float) -> float:
+    """Wait before reconnecting. A connection that worked for a while and then
+    dropped (the public RPC does this every couple of minutes) reconnects
+    almost at once; only quick repeated failures back off, up to a minute.
+    Every second waiting is a second of trades the sniper does not see."""
+    if alive_s >= 30.0:
+        return 1.0
+    return min(60.0, max(2.0, previous * 2))
 
 
 def main(argv=None) -> int:

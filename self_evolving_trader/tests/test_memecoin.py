@@ -291,3 +291,11 @@ class TestEngineMemory(unittest.TestCase):
                 self.assertIn("incumbent_hold", box["r"])
             finally:
                 eng.close()
+
+
+class TestReconnectBackoff(unittest.TestCase):
+    def test_long_lived_connection_reconnects_at_once(self):
+        from crypto_agent.memecoin.__main__ import next_backoff
+        self.assertEqual(next_backoff(60.0, 120.0), 1.0)      # worked for 2 min, then dropped
+        self.assertEqual(next_backoff(1.0, 0.5), 2.0)         # failing immediately: back off
+        self.assertEqual(next_backoff(32.0, 1.0), 60.0)
