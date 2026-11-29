@@ -95,8 +95,10 @@ agent's own walk-forward gate. Nothing is re-sent until the evidence changes.
 `--once` for one pass) invents strategies no agent has tried. For each exchange
 agent it catalogues every genome that agent ever evaluated plus every agent's
 champion, generates a few hundred candidates (fresh random rule sets, cross-breeds
-and heavy mutations of *other* agents' champions), keeps the ~12 farthest from
-anything already tried (normalised gene distance), and scores them with the
+and heavy mutations of *other* agents' champions), drops anything closer than
+0.08 normalised gene distance to what was already tried, keeps the most novel of
+each kind in equal shares (36 per agent; pure novelty ranking only ever picks
+random corners, which almost always lose), and scores them with the
 agent's own `evaluate` (same walk-forward, same deflation, same gates). A
 candidate is sent only if it clears enough hold-out trades, the drawdown cap,
 the generalisation check, a positive hold-out *and* the agent's champion

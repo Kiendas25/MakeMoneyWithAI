@@ -76,17 +76,17 @@ def invent(rng: random.Random, seeds: Sequence[Genome], n: int, allow_short: boo
     out: List[Genome] = []
     for i in range(n):
         r = rng.random()
-        if seeds and r < 0.35 and len(seeds) >= 2:
+        if seeds and r < 0.4 and len(seeds) >= 2:
             a, b = rng.sample(list(seeds), 2)
-            g = a.crossover(b, rng).mutate(rng, rate=0.6, scale=0.6)
-        elif seeds and r < 0.55:
-            g = rng.choice(list(seeds)).mutate(rng, rate=0.9, scale=1.0)
+            g, kind = a.crossover(b, rng).mutate(rng, rate=0.6, scale=0.6), "cross"
+        elif seeds and r < 0.7:
+            g, kind = rng.choice(list(seeds)).mutate(rng, rate=0.9, scale=1.0), "mutant"
         else:
-            g = Genome.random(rng)
+            g, kind = Genome.random(rng), "random"
         genes = Genome.repair(g.genes)
         if not allow_short:
             genes["allow_short"] = False
-        out.append(Genome.from_dict(genes, 0, "strategist"))
+        out.append(Genome.from_dict(genes, 0, f"strategist:{kind}"))
     return out
 
 
@@ -138,8 +138,8 @@ def read_agent(folder: Path, cfg: Config) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- one pass
-def run_once(root: Path, candidates: int = 300, test_per_agent: int = 12,
-             min_novelty: float = 0.12, seed: Optional[int] = None,
+def run_once(root: Path, candidates: int = 600, test_per_agent: int = 36,
+             min_novelty: float = 0.08, seed: Optional[int] = None,
              budget_s: float = 1500.0, max_send: int = 3) -> Dict[str, Any]:
     t0 = time.time()
     rng = random.Random(seed if seed is not None else int(time.time()))
@@ -177,7 +177,14 @@ def run_once(root: Path, candidates: int = 300, test_per_agent: int = 12,
         pool = [g for g in invent(rng, seeds, candidates, cfg.allow_short) if g.id not in seen_ids]
         scored = sorted(((novelty(gene_vector(g.genes), known), g) for g in pool),
                         key=lambda x: -x[0])
-        picks = [(nv, g) for nv, g in scored if nv >= min_novelty][:test_per_agent]
+        # equal quota per kind of idea: ranking purely by novelty would only ever
+        # pick the random corners of gene space, which almost always lose
+        kinds = sorted({g.origin for _, g in scored})
+        quota = max(1, test_per_agent // max(1, len(kinds)))
+        picks = []
+        for kind in kinds:
+            picks += [(nv, g) for nv, g in scored if g.origin == kind and nv >= min_novelty][:quota]
+        picks = sorted(picks, key=lambda x: -x[0])[:test_per_agent]
         engine = EvolutionEngine(cfg, brain=None, rng=random.Random(rng.random()))  # type: ignore[arg-type]
         # the bar is the champion re-scored *now*, on the same candles and the
         # same deflation - comparing against its score from promotion day would
@@ -198,7 +205,7 @@ def run_once(root: Path, candidates: int = 300, test_per_agent: int = 12,
                    "drawdown alto" if ev.worst_oos_drawdown > cfg.max_drawdown_pct else
                    "decorou o passado" if not engine._generalises(ev) else
                    "perde no teste" if ev.oos_fitness <= 0 else "pior que o campeão")
-            row = {"id": g.id, "why": why, "novelty": round(nv, 3), "fitness": round(ev.fitness, 3),
+            row = {"id": g.id, "why": why, "kind": g.origin.split(":", 1)[-1], "novelty": round(nv, 3), "fitness": round(ev.fitness, 3),
                    "oos": round(ev.oos_fitness, 3), "oos_trades": ev.pooled_oos_trades,
                    "passed": bool(ok_gates and competitive)}
             results.append(row)
@@ -220,6 +227,7 @@ def run_once(root: Path, candidates: int = 300, test_per_agent: int = 12,
             "catalogue": len(info["genomes"]), "invented": len(pool), "tested": len(results),
             "passed": len(passed), "champion_bar": None if bar is None else round(bar, 3),
             "reasons": dict(Counter(r["why"] for r in results)),
+            "passed_by_kind": dict(Counter(r["kind"] for r in results if r["passed"])),
             "best": max(results, key=lambda r: r["oos"]) if results else None, "results": results}
         log.info("strategist %s: tested %d novel strategies, %d passed", name, len(results), len(passed))
     report["seconds"] = round(time.time() - t0, 1)
@@ -253,8 +261,8 @@ def main(argv=None) -> int:
     ap.add_argument("--runs", required=True)
     ap.add_argument("--every", type=float, default=3600.0)
     ap.add_argument("--once", action="store_true")
-    ap.add_argument("--candidates", type=int, default=300)
-    ap.add_argument("--test-per-agent", type=int, default=12)
+    ap.add_argument("--candidates", type=int, default=600)
+    ap.add_argument("--test-per-agent", type=int, default=36)
     a = ap.parse_args(argv)
     root = Path(a.runs).resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
