@@ -43,6 +43,8 @@ def crypto(out: Path, n: int) -> None:
         if not s.endswith("USDT"):
             continue
         base = s[:-4]
+        if not (base.isascii() and base.isalnum()):
+            continue  # e.g. meme pairs with Chinese-character tickers
         if base in STABLE or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
             continue
         pairs.append((float(t.get("quoteVolume") or 0), base))
@@ -51,7 +53,11 @@ def crypto(out: Path, n: int) -> None:
     out.mkdir(parents=True, exist_ok=True)
     kept = 0
     for _vol, base in pairs[: n * 3]:
-        bars = prov.fetch_ohlcv(f"{base}/USDT", "1d", 1300)
+        try:
+            bars = prov.fetch_ohlcv(f"{base}/USDT", "1d", 1300)
+        except Exception as exc:
+            print("skip", base, exc, flush=True)
+            continue
         if len(bars) < 750:
             continue
         write(out / f"{base}.csv", [b.as_row() for b in bars])
