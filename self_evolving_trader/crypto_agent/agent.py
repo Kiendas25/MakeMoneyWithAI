@@ -249,9 +249,13 @@ class TradingAgent:
                     symbol, position, genome, frame, i, signal, equity, prices))
             else:
                 open_count = len(self.brain.b1.load_positions())
-                results.append(self._consider_entry(
+                result = self._consider_entry(
                     symbol, genome, frame, i, signal, equity, open_count,
-                    history=history, prices=prices))
+                    history=history, prices=prices)
+                if result.action == "flat" and self._may_explore():
+                    result = self._explore(symbol, candles, i, equity, open_count,
+                                           history, prices) or result
+                results.append(result)
 
         cycle = CycleResult(newest_ts, self.broker.equity(prices), results)
         cycle.lessons = self._maybe_maintenance(steps, history, cycle)
@@ -418,6 +422,7 @@ class TradingAgent:
             {"resets": resets, "equity": busted_at}, level="WARNING")
         self.brain.b1.record_equity(ts, self.broker.cash, self.broker.cash, 0.0)
         self.risk.resume()
+        self.risk.fresh_book()
         results.append(StepResult(ts, 0.0, self.broker.cash, "paper_reset",
                                   f"bust #{resets} at {busted_at:,.2f}; reset to "
                                   f"{self.cfg.start_cash:,.2f}", symbol=self.cfg.symbol))
@@ -471,11 +476,63 @@ class TradingAgent:
         return results
 
     # ------------------------------------------------------------------
+    EXPLORE_TAG = "explore "
+
+    def _may_explore(self) -> bool:
+        if self.cfg.mode != "paper" or not self.cfg.paper_explore:
+            return False
+        held = self.brain.b1.load_positions()
+        exploring = sum(1 for sym in held
+                        if str(self.brain.b1.get_state(f"agent.open_reason:{sym}", "") or "")
+                        .startswith(self.EXPLORE_TAG))
+        return exploring < self.cfg.explore_slots and len(held) < self.cfg.max_open_positions
+
+    def _explorers(self) -> List[Genome]:
+        """The best other strategies evolution has found (by hold-out score).
+
+        When the champion stands aside, paper mode lets one of these take a
+        small trade instead of the agent learning nothing: every such trade is
+        live evidence about a strategy the champion is not, and it feeds the
+        same memory and reports. Cached per generation.
+        """
+        gen = self.brain.b1.last_generation()
+        cache = getattr(self, "_explorer_cache", None)
+        if cache and cache[0] == (gen, self.champion.id):
+            return cache[1]
+        out, seen = [], {self.champion.id}
+        for rec in self.brain.b1.top_genomes(40):
+            if rec["id"] in seen or rec.get("status") == "champion":
+                continue
+            seen.add(rec["id"])
+            # Genes untouched: the position must point back at this exact
+            # genome (by id) so its exits keep following its own rules.
+            out.append(Genome.from_dict(rec["genes"], rec["generation"], "explorer"))
+            if len(out) >= self.cfg.explore_pool:
+                break
+        self._explorer_cache = ((gen, self.champion.id), out)
+        return out
+
+    def _explore(self, symbol: str, candles: List[Candle], i: int, equity: float,
+                 open_count: int, history, prices) -> Optional[StepResult]:
+        for g in self._explorers():
+            frame = rules.compute_frame(g, candles, min_edge=rules.min_edge_for(self.cfg))
+            sig = rules.signal_at(g, frame, i)
+            if sig.direction == 0:
+                continue
+            sig = dataclasses.replace(sig, reason=f"{self.EXPLORE_TAG}{g.id[:8]}: {sig.reason}")
+            # One attempt per market per bar: the first alternative with a
+            # signal gets the risk check (and the memory veto) like any entry.
+            return self._consider_entry(symbol, g, frame, i, sig, equity, open_count,
+                                        history=history, prices=prices,
+                                        size_scale=self.cfg.explore_size_mult)
+        return None
+
     def _consider_entry(
         self, symbol: str, genome: Genome, frame: rules.Frame, i: int,
         signal: Signal, equity: float, open_positions: int = 0,
         history: Optional[Dict[str, List[Candle]]] = None,
         prices: Optional[Dict[str, float]] = None,
+        size_scale: float = 1.0,
     ) -> StepResult:
         candle = frame.candles[i]
         if signal.direction == 0:
@@ -532,7 +589,7 @@ class TradingAgent:
             stop=stop,
             signal=signal,
             risk_scale=float(genome.genes["risk_scale"]),
-            size_mult=bias.size_mult * radar_mult * rules.probe_size_mult(genome, signal),
+            size_mult=bias.size_mult * radar_mult * rules.probe_size_mult(genome, signal) * size_scale,
             now_ms=candle.ts,
             symbol=symbol,
             open_positions=open_positions,

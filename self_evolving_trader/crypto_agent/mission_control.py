@@ -163,7 +163,7 @@ def orchestrator_state(root: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError):
         return None
     keys = ("generated_at", "totals", "why_losing", "why_winning", "advice", "by_timeframe",
-            "gave_back", "winners_capture", "shared", "recent", "evolution", "champions")
+            "gave_back", "winners_capture", "shared", "recent", "evolution", "champions", "by_mode")
     return {k: r.get(k) for k in keys}
 
 

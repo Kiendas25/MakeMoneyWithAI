@@ -185,7 +185,8 @@ function renderOrch(o){
   $("o-evo").innerHTML=(ev?`<div style="margin-bottom:6px">${esc(ev.text)}</div>`:"")+Object.entries(ch).map(([n,cs])=>cs.slice(-1).map(c=>`<div><b>${esc(n)}</b> <span class="mute">campeão ger. ${c.generation} · nota ${c.oos==null?"?":(+c.oos).toFixed(2)}</span> → live: ${c.live_n?`${c.live_n} trades <span class="${cls(c.live_avg_pct)}">${pct(c.live_avg_pct/100,3)}</span>`:'<span class="mute">sem trades fechadas</span>'}</div>`).join("")).join("");
   $("o-lose").innerHTML=bars(o.why_losing); $("o-win").innerHTML=bars(o.why_winning);
   const tf=Object.entries(o.by_timeframe||{});
-  $("o-tf").innerHTML=tf.map(([k,v])=>`<div>${esc(k)} <span class="mute">${v.n} trades</span> <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("")||'<div class="mute">sem dados</div>';
+  const md=Object.entries(o.by_mode||{}).map(([k,v])=>`<div class="mute">${esc(k)}: ${v.n} trades <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("");
+  $("o-tf").innerHTML=md+tf.map(([k,v])=>`<div>${esc(k)} <span class="mute">${v.n} trades</span> <span class="${cls(v.avg_pct)}">${pct(v.avg_pct/100,3)}</span></div>`).join("")||'<div class="mute">sem dados</div>';
   $("o-recent").innerHTML=(o.recent||[]).map(r=>`<div><time>${tm(r.exit_ts)}</time><b>${esc(r.agent)}</b> ${esc(r.symbol)} ${esc(r.side)} <span class="${cls(r.pnl_pct)}">${pct(r.pnl_pct)}</span> <span class="mute">melhor ${r.mfe==null?"–":pct(r.mfe)} · ${esc(r.reason_close)}</span> → ${esc(r.diagnosis)}</div>`).join("")||'<div class="mute">sem trades fechadas</div>';
 }
 async function tick(){

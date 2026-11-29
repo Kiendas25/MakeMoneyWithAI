@@ -70,6 +70,14 @@ class RiskManager:
         self._save()
         self.brain.log_event("halt", reason, level="ERROR")
 
+    def fresh_book(self) -> None:
+        """A paper reset starts a new book: the losses that busted the old one
+        (including the forced closes of the reset itself) must not leave every
+        coin in a post-loss cooldown or the day's trade count used up, or the
+        agent sits idle after every bust."""
+        self.state.update({"cooldowns": {}, "cooldown_until": 0, "trades_today": 0})
+        self._save()
+
     def resume(self) -> None:
         """Manual restart after a kill switch. Never called automatically -
         an agent that can un-halt itself has no kill switch.

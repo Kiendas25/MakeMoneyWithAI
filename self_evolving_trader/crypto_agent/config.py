@@ -40,6 +40,16 @@ class Config:
     live_capital_cap: float = 0.0
     history_bars: int = 1500
 
+    # --- exploration (paper only) ---
+    # When the champion has no signal on a market, let one of the next-best
+    # evolved strategies take a smaller trade there, so an idle agent keeps
+    # collecting live evidence. Explorer trades are tagged "explore ..." in
+    # their open reason and capped at explore_slots positions at a time.
+    paper_explore: bool = False
+    explore_slots: int = 2
+    explore_size_mult: float = 0.5
+    explore_pool: int = 6
+
     # --- margin / leverage (paper only) ---
     # Isolated-margin simulation of a USDT-M perpetual account. With
     # leverage > 1 (or a margin_per_trade cap) each position posts its own
@@ -248,6 +258,10 @@ class Config:
             raise ValueError("margin_per_trade must be >= 0")
         if not 0.0 <= self.maintenance_margin_rate < 1.0 / self.leverage:
             raise ValueError("maintenance_margin_rate must be below 1/leverage")
+        if self.mode == "live" and self.paper_explore:
+            raise ValueError("paper_explore is paper-only: live trades only the champion")
+        if not 0 < self.explore_size_mult <= 1.0:
+            raise ValueError("explore_size_mult must be in (0, 1]")
         if self.mode == "live" and (self.margin_mode or self.funding_enabled):
             raise ValueError("leverage, margin and funding are simulated in paper mode only; "
                              "the live brokers trade spot without leverage")

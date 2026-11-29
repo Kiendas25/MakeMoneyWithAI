@@ -187,3 +187,71 @@ class TestPaperRescale(unittest.TestCase):
                 self.assertFalse(agent.risk.halted)
             finally:
                 agent.close()
+
+
+class TestFreshBookAfterBust(unittest.TestCase):
+    def test_paper_reset_clears_cooldowns_and_daily_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = TradingAgent(make_config(tmp, paper_auto_reset=True))
+            try:
+                r = agent.risk
+                r.state.update({"halted": True, "halt_reason": "max drawdown breached",
+                                "cooldowns": {"BTC/USDT": 10 ** 15, "ETH/USDT": 10 ** 15},
+                                "trades_today": 40})
+                res = agent._maybe_paper_reset({}, first_ts(agent.cfg.seed))
+                self.assertIsNotNone(res)
+                self.assertFalse(r.halted)
+                self.assertEqual(r.state["cooldowns"], {})
+                self.assertEqual(r.state["trades_today"], 0)
+            finally:
+                agent.close()
+
+
+class TestExploration(unittest.TestCase):
+    def test_idle_champion_lets_an_evolved_alternative_trade_small(self):
+        import random as _r
+        from crypto_agent.core.types import Signal
+        from crypto_agent.strategy import rules
+        from crypto_agent.strategy.genome import Genome
+        from tests.test_overnight_fixes import gbm
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(tmp, paper_explore=True, explore_slots=1, explore_size_mult=0.5,
+                              allow_short=True, min_notional=1.0, start_cash=10_000.0)
+            agent = TradingAgent(cfg)
+            try:
+                candles = gbm(700, 0.012, seed=5)
+                rng = _r.Random(3)
+                found = None
+                for _ in range(200):
+                    g = Genome.random(rng)
+                    g = Genome.from_dict({**g.genes, "entry_threshold": 0.05, "allow_short": 1}, 4, "t")
+                    fr = rules.compute_frame(g, candles, min_edge=rules.min_edge_for(cfg))
+                    for i in range(400, 700):
+                        if rules.signal_at(g, fr, i).direction != 0:
+                            found = (g, i)
+                            break
+                    if found:
+                        break
+                g, i = found
+                agent.brain.b1.save_genome(g.id, 4, g.to_dict(), 0.3, 0.9, {}, status="candidate")
+                self.assertTrue(agent._may_explore())
+                res = agent._explore(cfg.symbol, candles[: i + 1], i, 10_000.0, 0, None, None)
+                self.assertTrue(res.action.startswith("open:"), res.reason)
+                pos = agent.brain.b1.load_positions()[cfg.symbol]
+                self.assertEqual(pos.genome_id, g.id)                       # exits follow its own rules
+                self.assertEqual(agent._genome_for_position(pos).id, g.id)
+                self.assertTrue(agent.brain.b1.get_state(f"agent.open_reason:{cfg.symbol}").startswith("explore "))
+                self.assertFalse(agent._may_explore())                     # the one slot is taken
+            finally:
+                agent.close()
+
+    def test_off_by_default_and_refused_live(self):
+        from crypto_agent.config import Config
+        with self.assertRaises(ValueError):
+            Config(mode="live", paper_explore=True).validate()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = TradingAgent(make_config(tmp))
+            try:
+                self.assertFalse(agent._may_explore())
+            finally:
+                agent.close()

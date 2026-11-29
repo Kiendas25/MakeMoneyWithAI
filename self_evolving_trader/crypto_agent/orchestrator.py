@@ -100,6 +100,7 @@ def read_agent(folder: Path) -> Dict[str, Any]:
             t["lead"] = m.group(1) if m else "?"
             t["agent"] = folder.name
             t["timeframe"] = tf
+            t["explore"] = (t.get("reason_open") or "").startswith("explore ")
         why_not = why_not_trading(conn)
         champions = champion_track_record(conn, trades)
         champ = conn.execute("""SELECT id, genes, oos_fitness, fitness FROM genomes
@@ -442,6 +443,7 @@ def run_once(root: Path, share: bool = True, now: Optional[float] = None) -> Dic
         "by_timeframe": by_tf,
         "by_side_regime": by_side_regime,
         "by_exit": group(trades, lambda t: t["reason_close"]),
+        "by_mode": group(trades, lambda t: "exploração" if t.get("explore") else "campeão"),
         "by_lead_module": group(trades, lambda t: t["lead"]),
         "gave_back": _gave_back(losers),
         "winners_capture": _capture(winners),
@@ -506,6 +508,10 @@ def render_md(r: Dict[str, Any]) -> str:
             live = (f"{c['live_n']} trades, {c['live_avg_pct']:+.3f}%/trade" if c["live_n"] else "sem trades fechadas")
             oos = f"{c['oos']:+.3f}" if c["oos"] is not None else "?"
             lines.append(f"  - {name} {c['id'][:8]} (ger. {c['generation']}, {c['status']}): nota {oos} → live: {live}")
+    if r.get("by_mode"):
+        lines += ["", "## Campeões vs exploração",
+                  *[f"- {k}: {v['n']} trades, {v['avg_pct']:+.3f}%/trade, acerto {v['win_rate']:.0%}"
+                    for k, v in r["by_mode"].items() if v.get("n")]]
     if r["why_losing"]:
         lines += ["", "## Porque perde", *[f"- {k}: {v:.0%}" for k, v in r["why_losing"].items()]]
     if r["why_winning"]:
