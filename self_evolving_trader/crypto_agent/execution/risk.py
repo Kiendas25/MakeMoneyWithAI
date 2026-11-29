@@ -142,6 +142,7 @@ class RiskManager:
         open_positions: int = 0,
         price_history: Optional[Dict[str, Sequence[Candle]]] = None,
         holdings: Optional[Dict[str, float]] = None,
+        used_margin: float = 0.0,
     ) -> RiskDecision:
         """Approve or refuse a new entry, sizing it within every active limit.
 
@@ -180,6 +181,10 @@ class RiskManager:
                 False, 0.0, f"daily loss limit hit ({daily_loss * 100:.1f}%)"
             )
 
+        if self.cfg.margin_mode:
+            return self._margin_entry(market, equity, price, stop, size_mult,
+                                      used_margin, price_history, holdings)
+
         qty = position_size(equity, price, stop, self.cfg, risk_scale, cash=cash if signal.direction > 0 else None)
         qty *= max(0.0, size_mult)
         if qty * price > equity * self.cfg.max_position_pct * 1.0001:
@@ -216,6 +221,42 @@ class RiskManager:
         return RiskDecision(True, qty, "within risk limits")
 
     # ------------------------------------------------------------------
+    def _margin_entry(self, market: str, equity: float, price: float, stop: Optional[float],
+                      size_mult: float, used_margin: float,
+                      price_history: Optional[Dict[str, Sequence[Candle]]],
+                      holdings: Optional[Dict[str, float]]) -> RiskDecision:
+        """Size an isolated-margin position: a fixed slice of margin, levered.
+
+        Margin is the money at stake (min of ``margin_per_trade`` and
+        ``max_position_pct`` of equity, trimmed by the memory multiplier and by
+        the margin still free); the position controls ``margin * leverage``.
+        A stop placed beyond the liquidation price would never fire - the
+        exchange would close the trade first, for the whole margin - so such
+        an entry is refused. Exposure caps (``holdings``) are in margin terms.
+        """
+        lev = self.cfg.leverage
+        liq_dist = 1.0 / lev - self.cfg.maintenance_margin_rate
+        if stop is not None and price > 0 and abs(price - stop) / price >= liq_dist:
+            return RiskDecision(
+                False, 0.0,
+                f"stop {abs(price - stop) / price * 100:.1f}% away is beyond the "
+                f"{liq_dist * 100:.1f}% liquidation distance at {lev:g}x")
+        cap = equity * self.cfg.max_position_pct
+        if self.cfg.margin_per_trade > 0:
+            cap = min(cap, self.cfg.margin_per_trade)
+        margin = cap * min(1.0, max(0.0, size_mult))
+        free = equity - used_margin
+        margin = min(margin, max(0.0, free) * 0.999)
+        qty = margin * lev / price if price > 0 else 0.0
+        if qty * price < self.cfg.min_notional or margin <= 0:
+            return RiskDecision(False, 0.0, "size below minimum notional (no free margin)")
+        if price_history:
+            refusal = self._correlated_exposure_reason(market, margin, equity, price_history,
+                                                       holdings or {})
+            if refusal:
+                return RiskDecision(False, 0.0, refusal)
+        return RiskDecision(True, qty, f"margin {margin:,.2f} x{lev:g}")
+
     def _correlated_exposure_reason(
         self,
         market: str,

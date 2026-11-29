@@ -155,6 +155,15 @@ class BinancePublicProvider:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def funding_rate(self, symbol: str) -> Optional[float]:
+        """Last settled USDT-M perpetual funding rate (public futures endpoint)."""
+        pair = self.to_exchange_symbol(symbol)
+        data = self._get(f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={pair}")
+        try:
+            return float(data["lastFundingRate"])  # type: ignore[index]
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def _get(self, url: str) -> List[list]:
         last_error: Optional[Exception] = None
         for attempt in range(self.retries):
@@ -210,6 +219,10 @@ class CcxtProvider:
 
 class CachedProvider:
     """Persist every candle in Brain 1 and survive network outages."""
+
+    def funding_rate(self, symbol: str) -> Optional[float]:
+        getter = getattr(self.inner, "funding_rate", None)
+        return getter(symbol) if getter is not None else None
 
     def __init__(self, inner: MarketDataProvider, store) -> None:
         self.inner = inner

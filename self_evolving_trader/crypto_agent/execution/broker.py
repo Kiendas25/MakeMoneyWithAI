@@ -179,6 +179,12 @@ class PaperBroker:
         )
         return fill
 
+    def adjust_cash(self, delta: float, reason: str) -> None:
+        """Book a cash movement that is not a fill (perpetual funding)."""
+        self._cash += delta
+        self._persist()
+        self.brain.log_event("cash_adjust", f"paper {reason}: {delta:+.4f}", {"cash": self._cash})
+
     def reset(self) -> None:
         self._cash = self.cfg.start_cash
         self._holdings = {}

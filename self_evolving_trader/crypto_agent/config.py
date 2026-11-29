@@ -40,6 +40,21 @@ class Config:
     live_capital_cap: float = 0.0
     history_bars: int = 1500
 
+    # --- margin / leverage (paper only) ---
+    # Isolated-margin simulation of a USDT-M perpetual account. With
+    # leverage > 1 (or a margin_per_trade cap) each position posts its own
+    # margin - min(margin_per_trade, max_position_pct * equity) - and controls
+    # margin * leverage of notional. It is liquidated when the price moves
+    # 1/leverage - maintenance_margin_rate against it, losing that margin.
+    leverage: float = 1.0
+    margin_per_trade: float = 0.0          # quote currency; 0 = no fixed cap
+    maintenance_margin_rate: float = 0.004  # Binance USDT-M tier 1 is 0.4%
+    # Perpetual funding: every 8 h (00/08/16 UTC) longs pay shorts when the
+    # rate is positive. The real last rate comes from Binance's public
+    # futures endpoint when available; funding_rate_8h is the fallback.
+    funding_enabled: bool = False
+    funding_rate_8h: float = 0.0001
+
     # --- runtime ---
     mode: str = "paper"  # paper | live
     poll_seconds: float = 60.0
@@ -197,6 +212,10 @@ class Config:
                 out[name] = raw
         return out
 
+    @property
+    def margin_mode(self) -> bool:
+        return self.leverage > 1.0 or self.margin_per_trade > 0
+
     def validate(self) -> None:
         from .core.types import timeframe_ms  # local import to avoid cycles
 
@@ -217,6 +236,15 @@ class Config:
             raise ValueError("live mode requires intrabar_guard: stops must be watched between bars")
         if self.live_capital_cap < 0:
             raise ValueError("live_capital_cap must be >= 0")
+        if not 1.0 <= self.leverage <= 20.0:
+            raise ValueError("leverage must be in [1, 20]")
+        if self.margin_per_trade < 0:
+            raise ValueError("margin_per_trade must be >= 0")
+        if not 0.0 <= self.maintenance_margin_rate < 1.0 / self.leverage:
+            raise ValueError("maintenance_margin_rate must be below 1/leverage")
+        if self.mode == "live" and (self.margin_mode or self.funding_enabled):
+            raise ValueError("leverage, margin and funding are simulated in paper mode only; "
+                             "the live brokers trade spot without leverage")
         if self.paper_auto_reset and self.mode == "live":
             raise ValueError("paper_auto_reset is paper-only; a live agent must stay halted")
         if self.population_size < 4:

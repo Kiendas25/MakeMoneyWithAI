@@ -53,6 +53,9 @@ def rescale(db: Path, old: float, new: float) -> str:
             book = _kv(conn, "open_positions", {}) or {}
             for p in book.values():
                 p["qty"] = float(p["qty"]) * f
+                for k in ("margin", "funding"):
+                    if k in p and p[k] is not None:
+                        p[k] = float(p[k]) * f
             _set(conn, "open_positions", book)
             risk = _kv(conn, "risk.state")
             if risk:

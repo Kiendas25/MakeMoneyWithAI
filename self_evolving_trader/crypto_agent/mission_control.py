@@ -98,7 +98,7 @@ def agent_state(folder: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
                       reason_close FROM trades ORDER BY exit_ts DESC LIMIT 8""")]
         positions = _kv(conn, "open_positions", {}) or {}
         out["positions"] = [{"symbol": s, **{k: p.get(k) for k in
-                             ("qty", "entry_price", "stop", "take_profit", "entry_ts", "regime")}}
+                             ("qty", "entry_price", "stop", "take_profit", "entry_ts", "regime", "margin", "leverage", "liq_price", "funding")}}
                             for s, p in positions.items()]
         last = conn.execute("SELECT MAX(ts) t FROM decisions").fetchone()["t"]
         out["last_decision_ts"] = last

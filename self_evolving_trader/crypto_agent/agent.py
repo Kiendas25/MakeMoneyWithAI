@@ -42,6 +42,7 @@ log = logging.getLogger(__name__)
 STEP_COUNT_KEY = "agent.steps"
 LAST_BAR_KEY = "agent.last_bar_ts"
 HEARTBEAT_KEY = "agent.heartbeat"
+FUNDING_KEY = "funding.last_ts"
 
 
 @dataclass
@@ -197,6 +198,7 @@ class TradingAgent:
         self.brain.b1.set_state(HEARTBEAT_KEY, int(time.time() * 1000))
         history = self.perceive(now)
         prices = self._marks({sym: candles[-1].close for sym, candles in history.items()})
+        self._apply_funding(now, prices)
         equity = self.broker.equity(prices) if prices else self.broker.cash
 
         if not history:
@@ -268,6 +270,9 @@ class TradingAgent:
         # low/high is lookahead, and doing it here but not there would recreate
         # the live-versus-backtest divergence the shared rule engine exists to
         # prevent. The ratchet is applied below, taking effect from bar i + 1.
+        if self._liquidated(position, candle.low, candle.high):
+            return self._close_position(symbol, position, genome, "liquidation",
+                                        float(position.liq_price), candle.ts, signal, prices)
         reason = rules.exit_reason(genome, frame, i, position, signal)
 
         if not reason:
@@ -304,7 +309,9 @@ class TradingAgent:
         signed_closed = closed_qty * (1 if position.qty > 0 else -1)
         entry_notional = abs(position.entry_price * signed_closed)
         entry_fee = entry_notional * (self.cfg.fee_bps / 10_000.0)
-        pnl = (fill.price - position.entry_price) * signed_closed - fill.fee - entry_fee
+        share = closed_qty / abs(position.qty) if position.qty else 1.0
+        funding = position.funding * share
+        pnl = (fill.price - position.entry_price) * signed_closed - fill.fee - entry_fee - funding
         trade = Trade(
             symbol=symbol,
             side=position.side,
@@ -329,6 +336,8 @@ class TradingAgent:
         remainder = abs(position.qty) - closed_qty
         if remainder > abs(position.qty) * 1e-6:
             position.qty = remainder * (1 if position.qty > 0 else -1)
+            position.funding -= funding
+            position.margin *= (1.0 - share)
             self.brain.b1.save_position(symbol, position)
             self.brain.b1.log_event(
                 "exit_partial",
@@ -440,7 +449,9 @@ class TradingAgent:
                 continue
             long = position.qty > 0
             reason = None
-            if position.stop is not None and (price <= position.stop if long else price >= position.stop):
+            if self._liquidated(position, price, price):
+                reason, price = "liquidation", float(position.liq_price)
+            elif position.stop is not None and (price <= position.stop if long else price >= position.stop):
                 locked = position.stop > position.entry_price if long else position.stop < position.entry_price
                 reason = "trailing_stop" if locked else "stop_loss"
             elif position.take_profit is not None and (
@@ -531,6 +542,7 @@ class TradingAgent:
             # already is.
             price_history=history,
             holdings=self._notional_held(prices or {}),
+            used_margin=self._margin_used(),
         )
         if not decision.approved:
             # Keep *why* the risk manager refused next to the signal: "veto:risk"
@@ -579,6 +591,12 @@ class TradingAgent:
             genome_id=genome.id,
             regime=signal.regime,
         )
+        if self.cfg.margin_mode:
+            lev = self.cfg.leverage
+            position.leverage = lev
+            position.margin = filled_qty * fill.price / lev
+            move = 1.0 / lev - self.cfg.maintenance_margin_rate
+            position.liq_price = fill.price * (1.0 - move if signal.direction > 0 else 1.0 + move)
         self.brain.b1.save_position(symbol, position)
         self.brain.b1.set_state(f"agent.open_reason:{symbol}",
                                 f"{signal.reason} | memory {bias.describe()}")
@@ -730,11 +748,71 @@ class TradingAgent:
         return results
 
     def _notional_held(self, prices: Dict[str, float]) -> Dict[str, float]:
-        """Current exposure per market, in quote currency."""
-        return {
-            symbol: abs(position.qty) * prices.get(symbol, position.entry_price)
-            for symbol, position in self.brain.b1.load_positions().items()
-        }
+        """Current exposure per market, in quote currency.
+
+        In margin mode the exposure caps are expressed in margin (money at
+        stake), so this returns margin per market; a position opened before
+        margin mode counts at its full 1x notional.
+        """
+        positions = self.brain.b1.load_positions().items()
+        if self.cfg.margin_mode:
+            return {symbol: (p.margin if p.margin > 0 else abs(p.qty) * p.entry_price)
+                    for symbol, p in positions}
+        return {symbol: abs(p.qty) * prices.get(symbol, p.entry_price) for symbol, p in positions}
+
+    def _margin_used(self) -> float:
+        if not self.cfg.margin_mode:
+            return 0.0
+        return sum(p.margin if p.margin > 0 else abs(p.qty) * p.entry_price
+                   for p in self.brain.b1.load_positions().values())
+
+    @staticmethod
+    def _liquidated(position: Position, low: float, high: float) -> bool:
+        if not position.liq_price:
+            return False
+        return low <= position.liq_price if position.qty > 0 else high >= position.liq_price
+
+    def _apply_funding(self, now: int, prices: Dict[str, float]) -> None:
+        """Charge or credit perpetual funding at each 00/08/16 UTC boundary.
+
+        A position pays ``qty * price * rate`` at every boundary it was open
+        across: positive rates make longs pay and shorts receive. The amount
+        moves the wallet now and is subtracted from the trade's P&L at close.
+        """
+        if not self.cfg.funding_enabled or not hasattr(self.broker, "adjust_cash"):
+            return
+        period = 8 * 3_600_000
+        last = self.brain.b1.get_state(FUNDING_KEY)
+        if last is None:
+            self.brain.b1.set_state(FUNDING_KEY, now // period * period)
+            return
+        boundary = int(last) + period
+        if boundary > now:
+            return
+        positions = self.brain.b1.load_positions()
+        while boundary <= now:
+            for symbol, p in positions.items():
+                if p.entry_ts >= boundary:
+                    continue
+                rate = self._funding_rate(symbol)
+                pay = p.qty * prices.get(symbol, p.entry_price) * rate
+                p.funding += pay
+                self.broker.adjust_cash(-pay, f"funding {symbol} {rate * 100:+.4f}%")
+            last, boundary = boundary, boundary + period
+        for symbol, p in positions.items():
+            self.brain.b1.save_position(symbol, p)
+        self.brain.b1.set_state(FUNDING_KEY, last)
+
+    def _funding_rate(self, symbol: str) -> float:
+        getter = getattr(self.provider, "funding_rate", None)
+        if getter is not None:
+            try:
+                rate = getter(symbol)
+                if rate is not None:
+                    return float(rate)
+            except Exception as exc:  # fall back to the configured rate
+                log.warning("funding rate for %s unavailable: %s", symbol, exc)
+        return self.cfg.funding_rate_8h
 
     def _reconcile_book(self) -> None:
         """Trust the exchange over our own records before trading anything.
