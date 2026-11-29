@@ -195,7 +195,7 @@ function renderStrat(s){
   if(!s){ $("s-list").innerHTML='<div class="mute">O estratega ainda não correu (start_strategist).</div>'; $("s-upd").textContent=""; return; }
   $("s-upd").textContent=`última passagem ${ago(s.generated_at)} atrás · ${s.seconds}s`;
   $("s-list").innerHTML=Object.entries(s.agents||{}).map(([n,a])=>a.skipped?`<div><b>${esc(n)}</b> <span class="mute">saltado: ${esc(a.skipped)}</span></div>`:
-    `<div><b>${esc(n)}</b> ${a.tested} novas testadas · <b class="${a.passed?"up":"mute"}">${a.passed} aprovadas</b>`
+    `<div><b>${esc(n)}</b> ${a.tested} novas testadas · <b class="${a.passed?"up":"mute"}">${a.passed} aprovadas</b> <span class="mute">(${a.beats_champion||0} melhores que o campeão · ${a.sent||0} enviadas)</span>`
     +(a.best?` <span class="mute">· melhor ${(+a.best.oos).toFixed(2)} vs campeão ${a.champion_bar==null?"–":(+a.champion_bar).toFixed(2)}</span>`:"")
     +` <span class="mute">· enviadas no total ${a.sent_total||0}</span>`
     +(a.champion_is_ours?' · <b class="up">campeão atual veio do estratega</b>':"")

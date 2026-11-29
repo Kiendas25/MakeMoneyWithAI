@@ -70,13 +70,14 @@ class TestRunOnce(unittest.TestCase):
         # gates loose enough that something passes; no champion so no bar to beat
         d = _agent(self.root, "1h", {"min_trades_for_promotion": 0, "min_generalisation": -100.0,
                                      "max_drawdown_pct": 1.0}, with_champion=False)
-        r = st.run_once(self.root, candidates=60, test_per_agent=6, seed=2, max_send=2)
+        r = st.run_once(self.root, candidates=90, test_per_agent=9, seed=2, max_send=2)
         sent = [x for x in r["agents"]["1h"]["results"] if x["passed"]]
         drop = d / "data" / st.DROP_FILE
         if not sent:
             self.skipTest("synthetic data produced no positive hold-out")
         payload = json.loads(drop.read_text())
         self.assertLessEqual(len(payload), 2)
+        self.assertEqual(r["agents"]["1h"]["sent"], len(payload))
         cfg = Config.load(str(d / "config.json"), data_dir=str(d / "data"))
         brain = DualBrain(cfg)
         try:

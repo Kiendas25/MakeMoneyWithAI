@@ -100,9 +100,10 @@ and heavy mutations of *other* agents' champions), drops anything closer than
 each kind in equal shares (36 per agent; pure novelty ranking only ever picks
 random corners, which almost always lose), and scores them with the
 agent's own `evaluate` (same walk-forward, same deflation, same gates). A
-candidate is sent only if it clears enough hold-out trades, the drawdown cap,
-the generalisation check, a positive hold-out *and* the agent's champion
-re-scored on the same candles. The best 3 go into `immigrants_strategist.json`
+candidate passes if it clears enough hold-out trades, the drawdown cap, the
+generalisation check and has a positive hold-out; the report also counts how
+many beat the agent's champion re-scored on the same candles (that is the
+agent's own promotion test, so it is not repeated as an entry bar). The best 3 go into `immigrants_strategist.json`
 (a separate file, so it never races the orchestrator); the engine absorbs every
 `immigrants*.json`. Sent strategies are candidates, not champions: they still
 have to win the agent's promotion margin. Report: `_strategist/report.json`,

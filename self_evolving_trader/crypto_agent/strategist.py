@@ -18,9 +18,11 @@ Each pass, for every exchange agent in the runs folder:
    evaluation the agent's evolution uses (multi-fold walk-forward, the same
    deflation for the number of looks at the data, the same gates: enough
    hold-out trades, drawdown cap, hold-out agrees with the fit).
-4. **Deliver** survivors that are also competitive (hold-out at least as good
-   as the agent's current champion) as ``immigrants_strategist.json`` in the
-   agent's data folder. The agent absorbs them into its population; they
+4. **Deliver** the best few survivors (all gates passed and a positive
+   hold-out) as ``immigrants_strategist.json`` in the agent's data folder,
+   flagging whether each also beats the champion re-scored on the same candles.
+   Below-champion survivors are still worth sending: new, validated genetic
+   material for breeding and for the agent's exploration slots. The agent absorbs them into its population; they
    still have to win its own promotion gate (with margin) to ever trade as
    champion.
 
@@ -200,18 +202,18 @@ def run_once(root: Path, candidates: int = 600, test_per_agent: int = 36,
                         and ev.worst_oos_drawdown <= cfg.max_drawdown_pct
                         and engine._generalises(ev) and ev.oos_fitness > 0)
             competitive = bar is None or ev.oos_fitness >= bar
-            why = ("passou" if ok_gates and competitive else
+            why = ("passou" if ok_gates else
                    "poucos trades" if ev.pooled_oos_trades < cfg.min_trades_for_promotion else
                    "drawdown alto" if ev.worst_oos_drawdown > cfg.max_drawdown_pct else
-                   "decorou o passado" if not engine._generalises(ev) else
-                   "perde no teste" if ev.oos_fitness <= 0 else "pior que o campeão")
+                   "decorou o passado" if not engine._generalises(ev) else "perde no teste")
             row = {"id": g.id, "why": why, "kind": g.origin.split(":", 1)[-1], "novelty": round(nv, 3), "fitness": round(ev.fitness, 3),
                    "oos": round(ev.oos_fitness, 3), "oos_trades": ev.pooled_oos_trades,
-                   "passed": bool(ok_gates and competitive)}
+                   "passed": bool(ok_gates), "beats_champion": bool(ok_gates and competitive)}
             results.append(row)
             if row["passed"]:
                 passed.append({"from": "strategist", "genome_id": g.id, "genes": g.to_dict(),
-                               "oos_fitness": ev.oos_fitness, "novelty": nv})
+                               "oos_fitness": ev.oos_fitness, "novelty": nv,
+                               "beats_champion": row["beats_champion"]})
         tested[name] = (tested.get(name, []) + [r["id"] for r in results])[-5000:]
         # the agent only has room for a few newcomers per generation; send the best
         passed = sorted(passed, key=lambda p: -p["oos_fitness"])[:max_send]
@@ -225,7 +227,9 @@ def run_once(root: Path, candidates: int = 600, test_per_agent: int = 36,
             "sent_total": len(sent.get(name, [])),
             "champion_is_ours": champ_id in set(sent.get(name, [])),
             "catalogue": len(info["genomes"]), "invented": len(pool), "tested": len(results),
-            "passed": len(passed), "champion_bar": None if bar is None else round(bar, 3),
+            "passed": sum(r["passed"] for r in results),
+            "beats_champion": sum(r["beats_champion"] for r in results), "sent": len(passed),
+            "champion_bar": None if bar is None else round(bar, 3),
             "reasons": dict(Counter(r["why"] for r in results)),
             "passed_by_kind": dict(Counter(r["kind"] for r in results if r["passed"])),
             "best": max(results, key=lambda r: r["oos"]) if results else None, "results": results}
@@ -248,7 +252,8 @@ def render_md(r: Dict[str, Any]) -> str:
             lines.append(f"- **{name}**: saltado ({a['skipped']})")
             continue
         best = a["best"]
-        lines.append(f"- **{name}**: {a['tested']} novas testadas, **{a['passed']} aprovadas**"
+        lines.append(f"- **{name}**: {a['tested']} novas testadas, **{a['passed']} aprovadas** "
+                     f"({a['beats_champion']} melhores que o campeão, {a['sent']} enviadas)"
                      + (f"; melhor nota {best['oos']:+.3f} (campeão {a['champion_bar']})" if best else "")
                      + ("; chumbos: " + ", ".join(f"{k} {v}" for k, v in a["reasons"].items() if k != "passou")
                         if a["reasons"] else "")
