@@ -12,6 +12,7 @@ dependencies = []          # the agent core runs on the standard library alone
 
 [project.optional-dependencies]
 exchange = ["ccxt>=4.2"]   # live trading and non-Binance market data
+memecoin = ["websockets>=12"]   # agent 10: pump.fun paper sniper feed
 dev = ["pytest>=8.0"]
 
 [project.scripts]

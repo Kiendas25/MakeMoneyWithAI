@@ -592,7 +592,7 @@ class TradingAgent:
             regime=signal.regime,
         )
         if self.cfg.margin_mode:
-            lev = self.cfg.leverage
+            lev = getattr(decision, "leverage", 0.0) or self.cfg.leverage
             position.leverage = lev
             position.margin = filled_qty * fill.price / lev
             move = 1.0 / lev - self.cfg.maintenance_margin_rate

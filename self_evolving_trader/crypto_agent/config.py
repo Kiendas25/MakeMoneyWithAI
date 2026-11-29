@@ -46,7 +46,11 @@ class Config:
     # margin - min(margin_per_trade, max_position_pct * equity) - and controls
     # margin * leverage of notional. It is liquidated when the price moves
     # 1/leverage - maintenance_margin_rate against it, losing that margin.
-    leverage: float = 1.0
+    leverage: float = 1.0                  # "fixed": every trade; "max": the ceiling
+    # "max" = maximum-risk mode: each trade uses the highest leverage (up to
+    # ``leverage``) whose liquidation price still sits beyond its stop.
+    leverage_mode: str = "fixed"
+    liq_buffer: float = 0.002              # gap kept between stop and liquidation
     margin_per_trade: float = 0.0          # quote currency; 0 = no fixed cap
     maintenance_margin_rate: float = 0.004  # Binance USDT-M tier 1 is 0.4%
     # Perpetual funding: every 8 h (00/08/16 UTC) longs pay shorts when the
@@ -236,8 +240,10 @@ class Config:
             raise ValueError("live mode requires intrabar_guard: stops must be watched between bars")
         if self.live_capital_cap < 0:
             raise ValueError("live_capital_cap must be >= 0")
-        if not 1.0 <= self.leverage <= 20.0:
-            raise ValueError("leverage must be in [1, 20]")
+        if not 1.0 <= self.leverage <= 125.0:
+            raise ValueError("leverage must be in [1, 125] (Binance's ceiling)")
+        if self.leverage_mode not in ("fixed", "max"):
+            raise ValueError("leverage_mode must be 'fixed' or 'max'")
         if self.margin_per_trade < 0:
             raise ValueError("margin_per_trade must be >= 0")
         if not 0.0 <= self.maintenance_margin_rate < 1.0 / self.leverage:

@@ -613,3 +613,19 @@ be good:
   evidence either way.
 - **Past performance, synthetic or historical, does not predict future
   returns.** Nothing here is financial advice.
+
+**Maximum-risk mode** (`leverage_mode: "max"`, paper): each trade uses the
+highest leverage, up to `leverage` (125x ceiling), whose liquidation price
+still sits beyond the trade's stop plus `liq_buffer`. A 3 % stop gets ~27x, a
+0.5 % stop ~90x; the margin per trade stays `margin_per_trade`.
+
+**pump.fun paper sniper** (`python -m crypto_agent.memecoin --dir <folder>`,
+needs `pip install websockets`): watches every new pump.fun coin through
+PumpPortal's free data websocket, buys young coins that show real demand
+(distinct buyers, net SOL in, rising price, creator not selling, not far up the
+curve) and sells on the first exit - a quick take-profit that can fire seconds
+after entry, stop, trailing stop, creator sell, time or inactivity. Fills are
+simulated on the bonding curve (1.25 % fee per side, priority fee, 1.5 s
+latency). Every coin's first five minutes are recorded and the rules are
+re-fitted hourly on the last 24 h, promoted only if they win on the newest
+30 % of coins they were not fitted on. Paper only: no wallet, no transactions.

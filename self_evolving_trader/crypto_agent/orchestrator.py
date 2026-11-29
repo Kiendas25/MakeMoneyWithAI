@@ -462,15 +462,22 @@ def run_once(root: Path, share: bool = True, now: Optional[float] = None) -> Dic
         except (OSError, ValueError):
             state = {}
         sent = state.setdefault("sent", {})
-        lessons = shared_lessons(by_side_regime, loss_diag, len(losers))
+        # Only the exchange agents share genomes and market lessons: a
+        # memecoin sniper's rules are not a genome, and pump.fun launches say
+        # nothing about BTC regimes (nor the reverse).
+        cross = [a for a in agents if a["cfg"].get("kind") != "memecoin"]
+        cross_trades = [t for a in cross for t in a["trades"]]
+        cross_losers = [t for t in cross_trades if t["pnl_pct"] <= 0]
+        lessons = shared_lessons(group(cross_trades, lambda t: f"{t['side']} @ {t['regime']}"),
+                                 share_of(cross_losers), len(cross_losers))
         # Re-share only when the evidence moved (a sample count changed), so a
         # quiet market does not reinforce the same memory every 15 minutes.
         lesson_key = _digest([(l["text"], l["meta"].get("samples"), l["meta"].get("losers"))
                               for l in lessons])
-        for a in agents:
+        for a in cross:
             data = root / a["name"] / "data"
             mine = sent.setdefault(a["name"], {"lessons": "", "genomes": []})
-            imms = [i for i in immigrants_for(a["name"], agents)
+            imms = [i for i in immigrants_for(a["name"], cross)
                     if i["genome_id"] not in mine["genomes"]]
             if imms:
                 _drop(data / IMMIGRANTS_FILE, imms)

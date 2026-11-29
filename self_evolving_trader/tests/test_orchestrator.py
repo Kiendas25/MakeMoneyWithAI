@@ -223,3 +223,22 @@ class TestChampionTrackRecord(unittest.TestCase):
         self.assertIn("sobreajuste", bad["text"])
         good = orch.evolution_verdict([mk(0.2), mk(0.1)])
         self.assertIn("a escolher bem", good["text"])
+
+
+class TestMemecoinAgentIsolated(unittest.TestCase):
+    def test_sniper_reported_but_never_shared(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            ex = _make_agent(root, "1h", [("long", -0.01, "stop_loss", 103.0, 98.9)] * 12, champion_oos=-0.1)
+            pump = _make_agent(root, "pump", [("long", 0.05, "take_profit", 106, 99)] * 10, champion_oos=0.9)
+            cfg = json.loads((pump / "config.json").read_text())
+            cfg["kind"] = "memecoin"
+            (pump / "config.json").write_text(json.dumps(cfg))
+            r = orch.run_once(root)
+            self.assertEqual(r["totals"]["n"], 22)                         # in the report
+            self.assertNotIn("pump", r["shared"])                          # nothing dropped there
+            self.assertFalse((pump / "data" / orch.LESSONS_FILE).exists())
+            self.assertFalse((ex / "data" / orch.IMMIGRANTS_FILE).exists())  # its rules are no genome
+        finally:
+            tmp.cleanup()

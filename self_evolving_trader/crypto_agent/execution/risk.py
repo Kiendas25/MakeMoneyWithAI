@@ -9,6 +9,7 @@ accident.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ class RiskDecision:
     approved: bool
     qty: float
     reason: str
+    leverage: float = 1.0
 
     def __bool__(self) -> bool:  # pragma: no cover - convenience
         return self.approved
@@ -235,6 +237,15 @@ class RiskManager:
         an entry is refused. Exposure caps (``holdings``) are in margin terms.
         """
         lev = self.cfg.leverage
+        if self.cfg.leverage_mode == "max":
+            # Maximum risk: the highest leverage whose liquidation price still
+            # sits beyond this trade's stop (plus a buffer for the fill). A
+            # tight stop buys a lot of leverage; a wide one buys little.
+            if stop is None or price <= 0 or stop == price:
+                return RiskDecision(False, 0.0, "max-leverage mode needs a stop")
+            dist = abs(price - stop) / price
+            lev = math.floor(1.0 / (dist + self.cfg.maintenance_margin_rate + self.cfg.liq_buffer))
+            lev = float(max(1, min(int(self.cfg.leverage), lev)))
         liq_dist = 1.0 / lev - self.cfg.maintenance_margin_rate
         if stop is not None and price > 0 and abs(price - stop) / price >= liq_dist:
             return RiskDecision(
@@ -255,7 +266,7 @@ class RiskManager:
                                                        holdings or {})
             if refusal:
                 return RiskDecision(False, 0.0, refusal)
-        return RiskDecision(True, qty, f"margin {margin:,.2f} x{lev:g}")
+        return RiskDecision(True, qty, f"margin {margin:,.2f} x{lev:g}", leverage=lev)
 
     def _correlated_exposure_reason(
         self,

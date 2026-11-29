@@ -25,7 +25,7 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(mode="live", funding_enabled=True).validate()
         with self.assertRaises(ValueError):
-            Config(leverage=50.0).validate()
+            Config(leverage=200.0).validate()
         Config(leverage=5.0, margin_per_trade=20.0).validate()
 
 
@@ -126,3 +126,24 @@ class TestLiquidationAndFunding(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMaxLeverageMode(unittest.TestCase):
+    def test_leverage_follows_the_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = TradingAgent(margin_cfg(tmp, leverage=125.0, leverage_mode="max"))
+            try:
+                sig = Signal(1, 0.9, "long", {}, "x")
+                chk = lambda stop: agent.risk.check_entry(
+                    equity=100.0, cash=100.0, price=100.0, stop=stop, signal=sig, risk_scale=1.0,
+                    now_ms=0, symbol="BTC/USDT")
+                wide, tight = chk(97.0), chk(99.5)
+                # 3% stop: floor(1 / (0.03 + 0.004 + 0.002)) = 27x; 0.5% stop: 90x
+                self.assertEqual((wide.leverage, tight.leverage), (27.0, 90.0))
+                self.assertAlmostEqual(wide.qty * 100, 20 * 27, places=6)
+                self.assertAlmostEqual(tight.qty * 100, 20 * 90, places=6)
+                liq_dist = 1 / 27 - 0.004
+                self.assertGreater(liq_dist, 0.03)            # liquidation beyond the stop
+                self.assertFalse(chk(None).approved)
+            finally:
+                agent.close()
