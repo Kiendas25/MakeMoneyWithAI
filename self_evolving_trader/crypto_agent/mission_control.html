@@ -61,7 +61,7 @@
   <section class="full">
     <h2>Torneio <span class="mute" style="text-transform:none">clica numa linha para ver o detalhe</span></h2>
     <table>
-      <thead><tr><th>Agente</th><th>Estado</th><th>Equity</th><th>Retorno (vida)</th><th>Rebent.</th><th>Trades</th><th>Acerto</th><th>Média/trade</th><th>Taxas</th><th>Posições</th><th>Curva</th><th>Atividade</th></tr></thead>
+      <thead><tr><th>Agente</th><th>Estado</th><th>Equity</th><th>Retorno (vida)</th><th>Rebent.</th><th>Trades</th><th>Acerto</th><th>Média/trade</th><th>Taxas</th><th>Posições</th><th>Gerações</th><th>Curva</th><th>Atividade</th></tr></thead>
       <tbody id="board"></tbody>
     </table>
   </section>
@@ -72,6 +72,8 @@
       <div><h2>Posições abertas</h2><div id="pos" class="list"></div></div>
       <div><h2>Decisões (sem contar flat/hold)</h2><div id="mix"></div></div>
     </div>
+    <h2 style="margin-top:14px">Porque entra / não entra (últimas 1000 decisões)</h2>
+    <div id="whynot"></div>
     <h2 style="margin-top:14px">Últimas trades</h2>
     <div id="trades" class="list"></div>
   </section>
@@ -144,7 +146,7 @@ function render(s){
     <td class="${a.resets?"down":""}">${a.resets??0}</td><td>${a.trades??0}</td>
     <td>${a.win_rate==null?"–":(a.win_rate*100).toFixed(0)+"%"}</td>
     <td class="${cls(a.avg_trade_pct)}">${pct(a.avg_trade_pct,3)}</td><td class="mute">${money(a.fees)}</td>
-    <td>${(a.positions||[]).length}</td><td>${spark(a.equity_curve)}</td><td class="mute">${ago(a.heartbeat_ts)}</td></tr>`).join("");
+    <td>${(a.positions||[]).length}</td><td class="mute">${a.generations??0}</td><td>${spark(a.equity_curve)}</td><td class="mute">${ago(a.heartbeat_ts)}</td></tr>`).join("");
   document.querySelectorAll("tr.row").forEach(tr=>tr.onclick=()=>{selected=tr.dataset.n;localStorage.setItem("mc.sel",selected);render(last);});
   const a=A.find(x=>x.name===selected); if(!a) return;
   $("d-title").innerHTML=`${esc(a.name)} · ${esc(a.timeframe)} · ${a.champion?`campeão gen ${a.champion.generation} (oos ${(+a.champion.oos_fitness).toFixed(3)})`:"sem campeão"}`;
@@ -153,6 +155,7 @@ function render(s){
   $("pos").innerHTML=(a.positions||[]).map(p=>`<div><b>${esc(p.symbol)}</b> ${p.qty>0?"long":"short"} @ ${money(p.entry_price)}<br><span class="mute">stop ${money(p.stop)} · alvo ${money(p.take_profit)} · ${esc(p.regime)}</span></div>`).join("")||'<div class="mute">nenhuma</div>';
   const mix=Object.entries(a.action_mix||{}).filter(([k])=>!["flat","hold","waiting"].includes(k)); const mx=Math.max(1,...mix.map(m=>m[1]));
   $("mix").innerHTML=mix.map(([k,n])=>`<div style="margin:5px 0"><span>${esc(k)}</span> <span class="mute">${n}</span><div class="bar"><i style="width:${n/mx*100}%"></i></div></div>`).join("")||'<div class="mute">sem decisões ainda</div>';
+  $("whynot").innerHTML=(a.why_not||[]).map(([k,share,n])=>`<div style="margin:5px 0"><span>${esc(k)}</span> <span class="mute">${(share*100).toFixed(0)}% · ${n}</span><div class="bar"><i style="width:${share*100}%"></i></div></div>`).join("")||'<div class="mute">sem decisões ainda</div>';
   $("trades").innerHTML=(a.recent_trades||[]).map(t=>`<div><time>${tm(t.exit_ts)}</time><b>${esc(t.symbol)}</b> ${esc(t.side)} <span class="${cls(t.pnl)}">${pct(t.pnl_pct)} (${t.pnl>=0?"+":""}${money(t.pnl)})</span> <span class="mute">${esc(t.reason_close)}</span></div>`).join("")||'<div class="mute">sem trades ainda</div>';
   $("events").innerHTML=(a.events||[]).map(e=>`<div><time>${tm(e.ts)}</time><span class="${e.level==="ERROR"?"down":e.level==="WARNING"?"":"mute"}">${esc(e.kind)}</span> ${esc(e.message).slice(0,160)}</div>`).join("");
   $("decisions").innerHTML=(a.recent_decisions||[]).map(d=>`<div><time>${tm(d.ts)}</time><b>${esc(d.symbol)}</b> ${esc(d.action)}<br><span class="mute">${esc(d.reason).slice(0,150)}</span></div>`).join("")||'<div class="mute">nada ainda</div>';

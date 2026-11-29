@@ -100,6 +100,7 @@ def read_agent(folder: Path) -> Dict[str, Any]:
             t["lead"] = m.group(1) if m else "?"
             t["agent"] = folder.name
             t["timeframe"] = tf
+        why_not = why_not_trading(conn)
         champ = conn.execute("""SELECT id, genes, oos_fitness, fitness FROM genomes
                                 WHERE status='champion' ORDER BY created_at DESC LIMIT 1""").fetchone()
         champion = None
@@ -110,7 +111,72 @@ def read_agent(folder: Path) -> Dict[str, Any]:
     finally:
         conn.close()
     return {"name": folder.name, "timeframe": tf, "cfg": cfg, "trades": trades,
-            "champion": champion, "round_trip": round_trip(cfg)}
+            "champion": champion, "round_trip": round_trip(cfg), "why_not": why_not}
+
+
+# ---------------------------------------------------------------- why not trading
+_RISK_LABELS = (
+    ("already holding", "limite de posições abertas"),
+    ("would hold", "limite de exposição (moedas correlacionadas)"),
+    ("cooling down", "pausa depois de uma perda"),
+    ("daily trade cap", "limite de trades por dia"),
+    ("daily loss limit", "limite de perda diária"),
+    ("size below minimum", "tamanho abaixo do mínimo"),
+    ("halted", "kill switch ativo"),
+    ("shorting disabled", "shorts desligados"),
+)
+
+
+def decision_bucket(action: str, reason: str) -> Optional[str]:
+    """Why an entry did (or did not) happen, in one stable Portuguese label.
+
+    Returns None for decisions that are not about entering (holds, exits).
+    """
+    act = (action or "").lower()
+    text = (reason or "").lower()
+    if act.startswith("open:"):
+        return "abriu trade"
+    if act.startswith("close:") or act in ("hold", "waiting"):
+        return None
+    if act == "veto:risk":
+        if " | " not in text:
+            return "risco (motivo não registado)"
+        head = text.split(" | ", 1)[0]
+        return next((lbl for key, lbl in _RISK_LABELS if head.startswith(key)), f"risco: {head[:40]}")
+    if act == "veto:memory":
+        return "a memória vetou (setups parecidos perderam)"
+    if act == "veto:metafilter":
+        return "o filtro de entradas vetou"
+    if act == "veto:radar":
+        return "o radar bloqueou (evento)"
+    if act == "flat":
+        if text.startswith("warming up"):
+            return "a aquecer indicadores"
+        if "cost floor" in text:
+            return "alvo não paga as taxas"
+        if "above genome ceiling" in text:
+            return "volatilidade acima do limite"
+        if "stands aside" in text:
+            return "fica de fora em mercado lateral"
+        if text.startswith("stand aside") or text.startswith("probe target"):
+            return "sinal fraco (abaixo do limiar)"
+        return " ".join(text.split()[:4]) or "sem sinal"
+    return act
+
+
+def why_not_trading(conn: sqlite3.Connection, window: int = 1000) -> List[List[Any]]:
+    """Share of each entry outcome over the last ``window`` decisions."""
+    rows = conn.execute(
+        "SELECT action, reason FROM decisions WHERE id > "
+        "(SELECT COALESCE(MAX(id), 0) - ? FROM decisions)", (window,)).fetchall()
+    counts: Dict[str, int] = defaultdict(int)
+    for r in rows:
+        b = decision_bucket(r[0], r[1])
+        if b:
+            counts[b] += 1
+    total = sum(counts.values())
+    return [[k, round(v / total, 3), v] for k, v in
+            sorted(counts.items(), key=lambda kv: -kv[1])] if total else []
 
 
 # ---------------------------------------------------------------- diagnosis
@@ -321,7 +387,8 @@ def run_once(root: Path, share: bool = True, now: Optional[float] = None) -> Dic
     report: Dict[str, Any] = {
         "generated_at": int(now * 1000),
         "agents": [{"name": a["name"], "timeframe": a["timeframe"], **_stats(a["trades"]),
-                    "champion_oos": (a["champion"] or {}).get("oos_fitness")} for a in agents],
+                    "champion_oos": (a["champion"] or {}).get("oos_fitness"),
+                    "why_not": a["why_not"][:5]} for a in agents],
         "totals": _stats(trades),
         "why_losing": loss_diag,
         "why_winning": share_of(winners),
@@ -381,8 +448,12 @@ def render_md(r: Dict[str, Any]) -> str:
         lines += ["", "## Porque perde", *[f"- {k}: {v:.0%}" for k, v in r["why_losing"].items()]]
     if r["why_winning"]:
         lines += ["", "## Porque ganha", *[f"- {k}: {v:.0%}" for k, v in r["why_winning"].items()]]
-    lines += ["", "## Por agente", *[f"- **{a['name']}**: {a.get('n', 0)} trades"
-                                     + (f", {a['avg_pct']:+.3f}%/trade" if a.get("n") else "") for a in r["agents"]]]
+    lines += ["", "## Por agente (e o que decide as entradas)"]
+    for a in r["agents"]:
+        lines.append(f"- **{a['name']}**: {a.get('n', 0)} trades"
+                     + (f", {a['avg_pct']:+.3f}%/trade" if a.get("n") else ""))
+        for label, share, _n in a.get("why_not") or []:
+            lines.append(f"  - {label}: {share:.0%}")
     if r["shared"]:
         lines += ["", "## Conhecimento partilhado nesta passagem",
                   *[f"- {k}: imigrantes de {', '.join(v['immigrants']) or 'nenhum'}; {v['lessons']} lições novas"
@@ -399,12 +470,17 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     root = Path(a.runs).resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not root.is_dir():
+        log.error("runs folder %s does not exist", root)
+        return 2
     while True:
         try:
             r = run_once(root, share=not a.no_share)
             log.info("pass done: %s trades, %s advice", r["totals"].get("n", 0), len(r["advice"]))
         except Exception:  # one bad pass must not end the coach
             log.exception("orchestrator pass failed")
+            if a.once:
+                return 1
         if a.once:
             return 0
         time.sleep(a.every)

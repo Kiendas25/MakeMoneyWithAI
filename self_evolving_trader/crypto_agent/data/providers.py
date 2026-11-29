@@ -217,8 +217,22 @@ class CachedProvider:
         self.name = f"cached:{getattr(inner, 'name', 'unknown')}"
 
     def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int) -> List[Candle]:
+        """Top up the stored history instead of re-downloading all of it.
+
+        The agent polls every ~20 s for ``history_bars`` (1500) bars per
+        market. Fetching all of them each time cost two exchange requests and
+        1500 upserts per market per poll for bars that had not changed. Once
+        the store holds a full window, only the bars since the newest stored
+        one are requested (plus a couple of overlap bars, so the bar that was
+        still forming last time is refreshed with its final values).
+        """
+        want = limit
+        cached = self.store.load_candles(symbol, timeframe, limit)
+        if len(cached) >= limit:
+            gap = int((time.time() * 1000 - cached[-1].ts) // timeframe_ms(timeframe)) + 3
+            want = max(3, min(limit, gap))
         try:
-            fresh = self.inner.fetch_ohlcv(symbol, timeframe, limit)
+            fresh = self.inner.fetch_ohlcv(symbol, timeframe, want)
             if fresh:
                 self.store.save_candles(symbol, timeframe, fresh)
         except Exception as exc:  # network trouble must not stop the agent

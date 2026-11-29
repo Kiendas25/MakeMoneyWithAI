@@ -119,6 +119,8 @@ def agent_state(folder: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
             out["champion"] = {"id": champ["id"], "generation": champ["generation"],
                                "oos_fitness": champ["oos_fitness"]}
         out["generations"] = conn.execute("SELECT COUNT(*) n FROM generations").fetchone()["n"]
+        from .orchestrator import why_not_trading
+        out["why_not"] = why_not_trading(conn)[:4]
         risk = _kv(conn, "risk.state", {}) or {}
         out["halted"] = bool(risk.get("halted"))
         out["halt_reason"] = risk.get("halt_reason", "")

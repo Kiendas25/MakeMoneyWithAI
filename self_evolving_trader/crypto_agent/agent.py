@@ -16,6 +16,7 @@ two brains, so ``Ctrl-C`` and a restart resume mid-position without confusion.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import logging
@@ -23,7 +24,7 @@ import os
 import signal
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from .brain.memory import DualBrain, MemoryBias
 from .config import Config
@@ -195,7 +196,7 @@ class TradingAgent:
         # a 1h agent's newest closed bar is always 1-2 hours old.
         self.brain.b1.set_state(HEARTBEAT_KEY, int(time.time() * 1000))
         history = self.perceive(now)
-        prices = {sym: candles[-1].close for sym, candles in history.items()}
+        prices = self._marks({sym: candles[-1].close for sym, candles in history.items()})
         equity = self.broker.equity(prices) if prices else self.broker.cash
 
         if not history:
@@ -352,6 +353,30 @@ class TradingAgent:
         )
 
     # ------------------------------------------------------------------
+    def _marks(self, prices: Dict[str, float]) -> Dict[str, float]:
+        """Fresh prices, plus a mark for every holding that has none this cycle.
+
+        A failed fetch (exchanges do answer HTTP 500) used to leave a held
+        symbol out of the map, and the broker marks a missing symbol at 0: a
+        long vanished from equity, the drawdown kill switch fired, and paper
+        mode booked a bust that never happened. A holding with no fresh quote
+        is marked at its last stored close, else its entry price.
+        """
+        marks = dict(prices)
+        positions = None
+        for symbol in self.broker.holdings:
+            if symbol in marks:
+                continue
+            rows = self.brain.b1.load_candles(symbol, self.cfg.timeframe, 1)
+            if rows:
+                marks[symbol] = rows[-1].close
+                continue
+            if positions is None:
+                positions = self.brain.b1.load_positions()
+            if symbol in positions:
+                marks[symbol] = positions[symbol].entry_price
+        return marks
+
     def _maybe_paper_reset(self, prices: Dict[str, float], ts: int) -> Optional["CycleResult"]:
         """Paper-only bust-and-restart, so a $100 experiment keeps learning.
 
@@ -639,10 +664,15 @@ class TradingAgent:
             {"config": self.cfg.to_dict()},
         )
         self._reconcile_book()
-        cycles: List[CycleResult] = []
+        # A bounded run returns every cycle; an endless one keeps only the
+        # recent ones. Appending forever grew memory by every signal and
+        # result of every 20-second poll for as long as the agent lived.
+        cycles: "Deque[CycleResult] | List[CycleResult]" = (
+            [] if max_steps is not None else collections.deque(maxlen=500))
+        done = 0
         failures = 0
         try:
-            while not self._stop and (max_steps is None or len(cycles) < max_steps):
+            while not self._stop and (max_steps is None or done < max_steps):
                 started = time.time()
                 if self.kill_requested():
                     self.flatten_and_stop("KILL file found")
@@ -651,6 +681,7 @@ class TradingAgent:
                     cycle = self.cycle()
                     failures = 0
                     cycles.append(cycle)
+                    done += 1
                     for result in cycle.results:
                         log.info(result.line())
                     if on_step:
@@ -665,14 +696,14 @@ class TradingAgent:
                         )
                         break
                     time.sleep(min(300.0, 2.0**failures))
-                if max_steps is not None and len(cycles) >= max_steps:
+                if max_steps is not None and done >= max_steps:
                     break
                 elapsed = time.time() - started
                 self._sleep(max(0.0, self.cfg.poll_seconds - elapsed))
         finally:
-            self.brain.b1.log_event("stop", f"agent stopped after {len(cycles)} cycles")
+            self.brain.b1.log_event("stop", f"agent stopped after {done} cycles")
             _release_lock(lock)
-        return cycles
+        return list(cycles)
 
     def kill_requested(self) -> bool:
         """An operator-owned emergency stop: create ``<data_dir>/KILL``."""
@@ -848,11 +879,10 @@ class _AgentLock:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         except OSError:  # pragma: no cover - best effort
             pass
+        # The file is deliberately left in place. Unlinking it after unlocking
+        # lets a waiting process lock the old inode while a third creates and
+        # locks a new file at the same path: two agents on one brain.
         fh.close()
-        try:
-            self.path.unlink()
-        except OSError:  # pragma: no cover - another agent may have it now
-            pass
 
 
 def _acquire_lock(cfg: Config) -> _AgentLock:
