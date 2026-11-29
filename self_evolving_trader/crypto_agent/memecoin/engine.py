@@ -18,6 +18,7 @@ import json
 import logging
 import random
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from ..brain.hippocampus import Hippocampus
 from ..core.types import Position, Signal
 from ..core.types import Trade as BookTrade
 from . import curve
+from .memory import PumpMemory
 from .strategy import Params, TokenTrace, entry_ok, exit_reason, features, learn, parse_event
 
 log = logging.getLogger("crypto_agent.memecoin")
@@ -81,7 +83,11 @@ class SniperEngine:
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.b1 = Hippocampus(self.dir / "brain1_episodic.sqlite3")
-        self.lab = sqlite3.connect(str(self.dir / "pump_lab.sqlite3"), timeout=10)
+        # The learner runs in a worker thread (so the feed never stalls), and
+        # touches this database too: allow cross-thread use, serialised by a lock.
+        self.lab = sqlite3.connect(str(self.dir / "pump_lab.sqlite3"), timeout=10,
+                                   check_same_thread=False)
+        self._lab_lock = threading.Lock()
         self.lab.execute("CREATE TABLE IF NOT EXISTS traces (mint TEXT PRIMARY KEY, created_ms INTEGER, "
                          "n INTEGER, data TEXT)")
         self.lab.execute("CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_ms)")
@@ -94,7 +100,12 @@ class SniperEngine:
         self.entered: set = set(self.held)
         self.pending: Dict[str, Dict[str, Any]] = {}
         self.sol_usd = sol_usd
-        self.last_learn = time.time()
+        self.memory = PumpMemory(self.dir / "brain2_semantic.sqlite3")
+        if len(self.memory) == 0:
+            self._backfill_memory()
+        # Learn right away on start-up when there are enough recorded coins,
+        # instead of waiting an hour with rules that may already be beaten.
+        self.last_learn = 0.0
         self.rng = random.Random(cfg.seed)
         self._last_equity_ms = 0
 
@@ -175,6 +186,12 @@ class SniperEngine:
             return
         self.entered.add(mint)    # one shot per coin, as in the replay
         sig = Signal(1, f["momentum"], self._why(f), f, "pump")
+        allow, size_mult, note = self.memory.judge(f)
+        if not allow:
+            self.b1.record_decision(now_ms, trace.symbol, "veto:memory",
+                                    Signal(1, f["momentum"], f"memória: {note} | {sig.reason}", f, "pump"),
+                                    self.params.id, False)
+            return
         busy = len(self.held) + sum(1 for p in self.pending.values() if p["side"] == "buy")
         if busy >= self.cfg.max_positions:
             self.b1.record_decision(now_ms, trace.symbol, "veto:risk",
@@ -182,11 +199,11 @@ class SniperEngine:
                                            f"(cap {self.cfg.max_positions}) | {sig.reason}", f, "pump"),
                                     self.params.id, False)
             return
-        usd = min(self.cfg.trade_usd, self.cash)
+        usd = min(self.cfg.trade_usd * size_mult, self.cash)
         if usd < 1.0 or self.sol_usd <= 0:
             return
         self.pending[mint] = {"side": "buy", "due": now_ms + self.cfg.latency_ms, "usd": usd,
-                              "features": f, "reason": sig.reason}
+                              "features": f, "reason": f"{sig.reason}; {note}"}
         self.b1.record_decision(now_ms, trace.symbol, "open:long", sig, self.params.id, True)
 
     def _check_exit(self, mint: str, now_ms: int) -> None:
@@ -236,6 +253,8 @@ class SniperEngine:
                 pnl_pct=pnl / h.usd_cost if h.usd_cost else 0.0, fees=fee_usd,
                 reason_open=json.dumps({k: round(v, 4) for k, v in h.features.items()}),
                 reason_close=order["reason"], genome_id=h.params_id, regime="pump"))
+            self.memory.add_trade(h.symbol, h.features, pnl / h.usd_cost if h.usd_cost else 0.0,
+                                  order["reason"], order["due"], (order["due"] - h.fill_ms) / 1000.0)
             self.b1.log_event("pump_sell", f"{h.symbol}: {order['reason']} after "
                               f"{(order['due'] - h.fill_ms) / 1000:.0f}s for {pnl:+.2f} USD "
                               f"({pnl / h.usd_cost * 100:+.1f}%)", {"mint": mint})
@@ -287,12 +306,14 @@ class SniperEngine:
     def _archive(self, trace: TokenTrace) -> None:
         if len(trace.trades) < 3 or not trace.creator:
             return  # dead on arrival, or a trace rebuilt after a restart (not a launch)
-        self.lab.execute("INSERT OR REPLACE INTO traces VALUES (?,?,?,?)",
-                         (trace.mint, trace.created_ms, len(trace.trades), trace.to_json()))
-        self.lab.commit()
+        with self._lab_lock:
+            self.lab.execute("INSERT OR REPLACE INTO traces VALUES (?,?,?,?)",
+                             (trace.mint, trace.created_ms, len(trace.trades), trace.to_json()))
+            self.lab.commit()
 
     def load_traces(self, since_ms: int) -> List[TokenTrace]:
-        rows = self.lab.execute("SELECT data FROM traces WHERE created_ms >= ?", (since_ms,)).fetchall()
+        with self._lab_lock:
+            rows = self.lab.execute("SELECT data FROM traces WHERE created_ms >= ?", (since_ms,)).fetchall()
         return [TokenTrace.from_json(r[0]) for r in rows]
 
     def maybe_learn(self, now_ms: int, force: bool = False) -> Optional[Dict[str, Any]]:
@@ -300,8 +321,12 @@ class SniperEngine:
             return None
         self.last_learn = time.time()
         since = now_ms - int(self.cfg.learn_window_h * 3_600_000)
-        self.lab.execute("DELETE FROM traces WHERE created_ms < ?", (now_ms - 48 * 3_600_000,))
-        self.lab.commit()
+        with self._lab_lock:
+            self.lab.execute("DELETE FROM traces WHERE created_ms < ?", (now_ms - 48 * 3_600_000,))
+            self.lab.commit()
+        knowledge = self.memory.reflect(self._closed_trades())
+        if knowledge:
+            self.b1.log_event("reflection", "pump memory: " + " | ".join(knowledge))
         traces = self.load_traces(since)
         if len(traces) < 200 or self.sol_usd <= 0:
             return {"skipped": f"only {len(traces)} recorded coins"}
@@ -327,7 +352,32 @@ class SniperEngine:
                               f"({len(traces)} coins replayed)", report)
         return report
 
+    def _closed_trades(self) -> List[Dict[str, Any]]:
+        out = []
+        for t in self.b1.recent_trades(5000):
+            try:
+                f = json.loads(t.reason_open or "{}")
+            except ValueError:
+                f = {}
+            if isinstance(f, dict) and f:
+                out.append({"features": f, "pnl": t.pnl, "pnl_pct": t.pnl_pct,
+                            "reason": t.reason_close, "symbol": t.symbol,
+                            "exit_ts": t.exit_ts, "held_s": (t.exit_ts - t.entry_ts) / 1000.0})
+        return out
+
+    def _backfill_memory(self) -> None:
+        """Teach Brain 2 everything already traded (the sniper ran before it had one)."""
+        trades = sorted(self._closed_trades(), key=lambda t: t["exit_ts"])
+        for t in trades:
+            self.memory.add_trade(t["symbol"], t["features"], t["pnl_pct"], t["reason"],
+                                  t["exit_ts"], t["held_s"])
+        if trades:
+            knowledge = self.memory.reflect(trades)
+            self.b1.log_event("memory_backfill", f"pump memory learned {len(trades)} past trades: "
+                              + " | ".join(knowledge))
+
     def close(self) -> None:
         self._persist()
+        self.memory.close()
         self.lab.close()
         self.b1.close()

@@ -231,3 +231,63 @@ class TestSolanaFeed(unittest.TestCase):
 
     def test_b58_known_value(self):
         self.assertEqual(self.sf.b58encode(b"\0\0\x01"), "112")
+
+
+class TestPumpMemory(unittest.TestCase):
+    HOT = {"momentum": 2.0, "net_sol": 45.0, "vsol": 52.0, "buyers": 20, "age_s": 5}
+    SLOW = {"momentum": 0.3, "net_sol": 8.0, "vsol": 34.0, "buyers": 8, "age_s": 5}
+
+    def test_vetoes_setups_that_kept_losing_and_trims_mild_ones(self):
+        from crypto_agent.memecoin.memory import PumpMemory
+        with tempfile.TemporaryDirectory() as tmp:
+            m = PumpMemory(Path(tmp) / "b2.sqlite3")
+            self.assertEqual(m.judge(self.SLOW)[:2], (True, 1.0))          # too little memory yet
+            for i in range(8):
+                m.add_trade("S", self.SLOW, -0.15, "dev_sold", 1000 + i, 4)
+                m.add_trade("H", self.HOT, 0.4 if i % 2 else -0.3, "quick_profit", 2000 + i, 9)
+            allow, mult, note = m.judge(self.SLOW)
+            self.assertFalse(allow, note)
+            allow, mult, _ = m.judge(self.HOT)
+            self.assertTrue(allow)
+            self.assertEqual(mult, 1.0)                                    # never sizes up
+            m.close()
+            again = PumpMemory(Path(tmp) / "b2.sqlite3")                    # persisted
+            self.assertEqual(len(again), 16)
+            lessons = again.reflect([{"features": self.SLOW, "pnl": -3.0, "pnl_pct": -0.15,
+                                      "reason": "stop_loss"}] * 3)
+            self.assertTrue(any("stop" in l for l in lessons))
+            again.close()
+
+
+class TestEngineMemory(unittest.TestCase):
+    def test_backfill_veto_and_learning_in_a_worker_thread(self):
+        import threading
+        from crypto_agent.core.types import Trade as BookTrade
+        from crypto_agent.memecoin.engine import SniperConfig, SniperEngine
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = SniperEngine(d, SniperConfig(), sol_usd=SOL_USD)
+            slow = {"momentum": 0.3, "net_sol": 8.0, "vsol": 34.0, "buyers": 8.0, "age_s": 5.0,
+                    "dev_sold": 0.0, "trades": 9.0}
+            import json as _j
+            for i in range(10):     # past trades recorded before Brain 2 existed
+                eng.b1.record_trade(BookTrade("OLD", "long", 1.0, i, 1.0, i + 1, 0.8, -4.0, -0.2, 0.5,
+                                              _j.dumps(slow), "dev_sold", "p", "pump"))
+            eng.memory.close()
+            (d / "brain2_semantic.sqlite3").unlink()
+            eng.close()
+            eng = SniperEngine(d, SniperConfig(), sol_usd=SOL_USD)          # backfills on start
+            try:
+                self.assertEqual(len(eng.memory), 10)
+                self.assertFalse(eng.memory.judge(slow)[0])
+                # the learner must work from the runner's worker thread
+                rng = random.Random(2)
+                for k in range(220):
+                    c = Coin(mint=f"Z{k}", t0=k * 400_000)
+                    eng._archive(c.trace(pump(n_buyers=rng.randint(3, 12))))
+                box = {}
+                th = threading.Thread(target=lambda: box.update(r=eng.maybe_learn(220 * 400_000, force=True)))
+                th.start(); th.join()
+                self.assertIn("incumbent_hold", box["r"])
+            finally:
+                eng.close()
