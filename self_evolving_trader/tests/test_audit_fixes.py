@@ -143,8 +143,9 @@ class TestWhyNotTrading(unittest.TestCase):
                          [("flat", "x cost floor")] * 3 + [("open:short", "s")] + [("hold", "h")] * 9)
         self.assertEqual(why_not_trading(conn), [["alvo não paga as taxas", 0.75, 3],
                                                  ["abriu trade", 0.25, 1]])
-        self.assertEqual(why_not_trading(sqlite3.connect(":memory:").execute(
-            "CREATE TABLE decisions (id INTEGER PRIMARY KEY, action TEXT, reason TEXT)").connection), [])
+        conn.execute("DELETE FROM decisions")
+        self.assertEqual(why_not_trading(conn), [])
+        conn.close()
 
 
 class TestOrchestratorCli(unittest.TestCase):
