@@ -395,7 +395,7 @@ class SniperEngine:
                               f"(incumbent {report['incumbent_hold']['mean'] * 100:+.1f}%)", report)
         else:
             self.b1.log_event("generation", f"pump gen {gen}: rules {self.params.id} kept "
-                              f"({len(traces)} coins replayed)", report)
+                              f"({report.get('traces', '?')} coins replayed)", report)
         return report
 
     def _closed_trades(self) -> List[Dict[str, Any]]:

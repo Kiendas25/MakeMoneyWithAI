@@ -449,3 +449,23 @@ class TestLearnJob(unittest.TestCase):
                 self.assertIn("skipped", learn_job.run(lab, 10 ** 15, Params().to_dict(), 0.2, 0.0003, 1500, 5))
             finally:
                 eng.close()
+
+
+class TestLearnerKeepsRules(unittest.TestCase):
+    def test_not_promoted_path_logs_and_returns(self):
+        rng = random.Random(9)
+        with tempfile.TemporaryDirectory() as t:
+            eng = SniperEngine(Path(t), SniperConfig(), sol_usd=SOL_USD)
+            try:
+                for k in range(210):     # coins that never pump: nothing can be promoted
+                    c = Coin(mint=f"N{k}", t0=k * 400_000)
+                    eng._archive(c.trace(pump(n_buyers=rng.randint(8, 12),
+                                              then=[(800, "sell", f"w{i}", 0.5) for i in range(6)])))
+                before = eng.params.id
+                r = eng.maybe_learn(210 * 400_000, force=True)
+                self.assertFalse(r["promoted"])
+                self.assertEqual(eng.params.id, before)
+                ev = [e for e in eng.b1.recent_events(10) if e["kind"] == "generation"]
+                self.assertTrue(ev and "coins replayed" in ev[0]["message"])
+            finally:
+                eng.close()

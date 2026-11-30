@@ -55,9 +55,13 @@ async def _ticker(engine: SniperEngine, ws) -> None:
         if dropped and ws is not None:
             await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": dropped}))
         if time.time() - engine.last_learn >= engine.cfg.learn_every_s:
-            report = await loop.run_in_executor(None, engine.maybe_learn, now_ms())
-            log.info("learner: %s", {k: report.get(k) for k in ("promoted", "traces", "skipped")}
-                     if report else None)
+            try:   # a learner failure must never take the feed (and open positions) down
+                report = await loop.run_in_executor(None, engine.maybe_learn, now_ms())
+                log.info("learner: %s", {k: report.get(k) for k in ("promoted", "traces", "skipped")}
+                         if report else None)
+            except Exception:
+                log.exception("learner failed; trading continues with the current rules")
+                engine.b1.log_event("learner_error", "learner failed; rules unchanged", level="WARNING")
 
 
 ENV_WS = "JAI_SOLANA_WS"         # full wss URL(s), comma-separated; may embed an API key
