@@ -299,3 +299,132 @@ class TestReconnectBackoff(unittest.TestCase):
         self.assertEqual(next_backoff(60.0, 120.0), 1.0)      # worked for 2 min, then dropped
         self.assertEqual(next_backoff(1.0, 0.5), 2.0)         # failing immediately: back off
         self.assertEqual(next_backoff(32.0, 1.0), 60.0)
+
+
+class TestRunnerAndEntryCap(unittest.TestCase):
+    """Partial take + runner, the momentum cap, and the stricter learner."""
+    P = Params(min_age_s=3, min_buyers=8, min_net_sol=2.0, min_momentum=0.05)
+
+    def test_runner_keeps_riding_after_partial_take(self):
+        ev = pump(then=[(500, "buy", f"x{i}", 1.5) for i in range(12)]
+                  + [(500, "buy", f"y{i}", 3.0) for i in range(20)] + [(70_000, "buy", "end", 0.01)])
+        all_in = simulate(Coin().trace(ev), self.P, 0.2, 0.0003, 1500)
+        import dataclasses
+        half = dataclasses.replace(self.P, take_frac=0.5, runner_drop=0.3)
+        r = simulate(Coin().trace(ev), half, 0.2, 0.0003, 1500)
+        self.assertEqual(all_in["reason"], "quick_profit")
+        self.assertTrue(r["reason"].startswith("take_partial+"))
+        self.assertGreater(r["pnl"], all_in["pnl"])          # the runner caught the bigger pump
+
+    def test_runner_never_rides_back_below_cost(self):
+        from crypto_agent.memecoin.strategy import exit_reason
+        p = Params(take_frac=0.5, runner_drop=0.5)
+        self.assertEqual(exit_reason(-0.01, 0.4, 10, 0, False, p, took=True), "runner_stop")
+        self.assertIsNone(exit_reason(0.3, 0.4, 10, 0, False, p, took=True))
+        self.assertEqual(exit_reason(0.5, 0.5, 10, 0, True, p, took=True), "dev_sold")
+        self.assertEqual(exit_reason(0.6, 0.6, 10, 0, False, Params(take_frac=0.5, take_profit=0.5)),
+                         "take_partial")
+
+    def test_momentum_cap_skips_coins_that_already_ran(self):
+        import dataclasses
+        ev = pump(sol=1.5)          # a big early run: momentum far above +100 %
+        self.assertIsNotNone(simulate(Coin().trace(ev + [(500, "buy", "z", 0.1)]), self.P, 0.2, 0.0003, 1500))
+        capped = dataclasses.replace(self.P, max_momentum=0.3)
+        self.assertIsNone(simulate(Coin().trace(ev + [(500, "buy", "z", 0.1)]), capped, 0.2, 0.0003, 1500))
+
+    def test_old_params_still_load(self):
+        p = Params.from_dict({"take_profit": 0.3, "stop_loss": 0.15})
+        self.assertEqual(p.take_frac, 0.0)
+        self.assertEqual(p.max_momentum, 9.0)
+
+    def test_learner_needs_enough_hold_out_trades(self):
+        rng = random.Random(4)
+        traces = []
+        for k in range(60):        # far too few coins for 20+ hold-out trades
+            c = Coin(mint=f"C{k}", t0=k * 600_000)
+            traces.append(c.trace(pump(n_buyers=rng.randint(8, 14), then=[(400, "buy", f"x{i}", 1.2) for i in range(10)])))
+        best, rep = learn(traces, Params(), 0.2, 0.0003, 1500, random.Random(1), candidates=12)
+        self.assertFalse(rep["promoted"])
+        self.assertEqual(best, Params())
+
+
+class TestEnginePartial(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.eng = SniperEngine(Path(self.tmp.name), SniperConfig(latency_ms=1500), sol_usd=SOL_USD)
+        self.eng.params = Params(min_age_s=3, min_buyers=8, min_net_sol=2.0, min_momentum=0.05,
+                                 take_frac=0.5, runner_drop=0.3)
+
+    def tearDown(self):
+        self.eng.close()
+        self.tmp.cleanup()
+
+    def feed(self, coin, events):
+        for dt, side, trader, sol in events:
+            coin.t += dt
+            self.eng.on_event(coin.msg(side, trader, sol), coin.t)
+            self.eng.tick(coin.t)
+
+    def test_partial_then_runner_is_one_trade(self):
+        c = Coin()
+        self.feed(c, pump() + [(2000, "buy", "z", 0.1)])
+        self.assertIn("M1", self.eng.held)
+        self.feed(c, [(500, "buy", f"x{i}", 1.5) for i in range(12)] + [(2000, "buy", "q", 0.01)])
+        h = self.eng.held.get("M1")
+        self.assertIsNotNone(h)
+        self.assertTrue(h.took)
+        self.assertLess(h.tokens, h.tokens0)
+        self.assertEqual(self.eng.b1.recent_trades(5), [])      # not closed yet
+        cash_mid = self.eng.cash
+        self.assertGreater(cash_mid, 80.0)
+        # dump: the runner is sold, and the whole round trip is ONE trade
+        self.feed(c, [(500, "sell", f"x{i}", 1.5) for i in range(12)] + [(2000, "buy", "q2", 0.01)])
+        trades = self.eng.b1.recent_trades(5)
+        self.assertEqual(len(trades), 1)
+        self.assertTrue(trades[0].reason_close.startswith("take_partial+"))
+        self.assertGreater(trades[0].pnl, 0)                     # half banked at the top
+        self.assertAlmostEqual(trades[0].pnl, self.eng.cash - 100.0, places=6)
+        self.assertEqual(self.eng.held, {})
+
+    def test_partial_survives_restart(self):
+        c = Coin()
+        self.feed(c, pump() + [(2000, "buy", "z", 0.1)] + [(500, "buy", f"x{i}", 1.5) for i in range(12)]
+                  + [(2000, "buy", "q", 0.01)])
+        self.assertTrue(self.eng.held["M1"].took)
+        d = Path(self.tmp.name)
+        self.eng.close()
+        self.eng = SniperEngine(d, SniperConfig(latency_ms=1500), sol_usd=SOL_USD)
+        h = self.eng.held["M1"]
+        self.assertTrue(h.took)
+        self.assertGreater(h.sold_usd, 0)
+
+
+class TestRedundantFeed(unittest.TestCase):
+    def test_dedupe_and_redact_and_env(self):
+        import base64, json, os, struct
+        from unittest import mock
+        from crypto_agent.memecoin import __main__ as m
+        from crypto_agent.memecoin import solana_feed as sf
+        self.assertNotIn("SECRET", m.redact("wss://x.io/?api-key=SECRET"))
+        with mock.patch.dict(os.environ, {"HELIUS_API_KEY": "K1"}, clear=False):
+            os.environ.pop("JAI_SOLANA_WS", None)
+            self.assertEqual(m.feed_urls(SniperConfig()), ["wss://mainnet.helius-rpc.com/?api-key=K1"])
+        with mock.patch.dict(os.environ, {"JAI_SOLANA_WS": "wss://a, wss://b"}, clear=False):
+            self.assertEqual(m.feed_urls(SniperConfig()), ["wss://a", "wss://b"])
+        mint, user = bytes(range(32)), bytes([7] * 32)
+
+        def stx(x):
+            b = x.encode(); return struct.pack("<I", len(b)) + b
+        create = sf.CREATE_DISC + stx("A") + stx("A") + stx("u") + mint + bytes([9] * 32) + user + b"\0" * 40
+        raw = json.dumps({"method": "logsNotification", "params": {"result": {"value": {
+            "signature": "SIG1", "err": None, "logs": ["Program data: " + base64.b64encode(create).decode()]}}}})
+        with tempfile.TemporaryDirectory() as t:
+            eng = SniperEngine(Path(t), SniperConfig(), sol_usd=SOL_USD)
+            try:
+                dd = m.Dedupe(size=10)
+                self.assertEqual(m.handle_raw(eng, raw, dd), 1)
+                self.assertEqual(m.handle_raw(eng, raw, dd), 0)   # same tx from the 2nd connection
+                self.assertEqual(len(eng.traces), 1)
+                self.assertEqual(m.handle_raw(eng, "not json", dd), 0)
+            finally:
+                eng.close()

@@ -47,7 +47,7 @@ class SniperConfig:
     prio_sol: float = 0.0003       # priority/network fee per transaction
     watch_s: float = 300.0         # how long a new coin is followed and recorded
     max_watched: int = 400
-    learn_every_s: float = 3600.0
+    learn_every_s: float = 10800.0  # every 3 h: an hour of coins is too little to re-fit on
     learn_window_h: float = 24.0
     bust_pct: float = 0.10         # paper reset when equity falls below 10 % of start
     seed: int = 101
@@ -55,6 +55,10 @@ class SniperConfig:
     # every trade); "pumpportal": PumpPortal's stream (trades need a funded key).
     feed: str = "solana"
     rpc_ws: str = "wss://api.mainnet-beta.solana.com"
+    # Parallel identical subscriptions, de-duplicated by transaction: the public
+    # RPC drops each connection every minute or two, and the second one covers
+    # the reconnect gap (so held coins are never blind).
+    feed_connections: int = 2
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "SniperConfig":
@@ -75,6 +79,15 @@ class Held:
     features: Dict[str, float] = field(default_factory=dict)
     last_vsol: float = 0.0     # last curve state seen, to survive a restart
     last_vtok: float = 0.0
+    tokens0: float = 0.0       # bought; ``tokens`` is what is left after a partial take
+    sold_sol: float = 0.0      # proceeds of partial sells so far
+    sold_usd: float = 0.0
+    fee_sol: float = 0.0
+    took: bool = False         # partial take done: the rest is a runner
+
+    def cost_left_sol(self) -> float:
+        base = self.tokens0 or self.tokens
+        return self.sol_cost * (self.tokens / base) if base else self.sol_cost
 
 
 class SniperEngine:
@@ -212,12 +225,15 @@ class SniperEngine:
             return
         last = trace.last
         value = curve.sell_sol(last.vsol, last.vtok, h.tokens) - self.cfg.prio_sol
-        pnl = value / h.sol_cost - 1.0
+        pnl = value / h.cost_left_sol() - 1.0     # per unit still held
         h.best = max(h.best, pnl)
         dev = any(t.side == "sell" and t.trader == trace.creator for t in trace.trades)
         reason = exit_reason(pnl, h.best, (now_ms - h.fill_ms) / 1000.0,
-                             (now_ms - last.t) / 1000.0, dev, self.params)
-        if reason:
+                             (now_ms - last.t) / 1000.0, dev, self.params, h.took)
+        if reason == "take_partial":
+            self.pending[mint] = {"side": "sell", "due": now_ms + self.cfg.latency_ms,
+                                  "reason": reason, "frac": self.params.take_frac}
+        elif reason:
             self.pending[mint] = {"side": "sell", "due": now_ms + self.cfg.latency_ms, "reason": reason}
 
     def _fill_pending(self, mint: str, now_ms: int) -> None:
@@ -236,26 +252,44 @@ class SniperEngine:
             self.cash -= usd
             self.held[mint] = Held(mint, trace.symbol, tokens, sol_in + self.cfg.prio_sol, usd,
                                    order["due"], params_id=self.params.id, features=order["features"],
-                                   last_vsol=state.vsol, last_vtok=state.vtok)
+                                   last_vsol=state.vsol, last_vtok=state.vtok, tokens0=tokens)
             self.b1.log_event("pump_buy", f"{trace.symbol}: bought {tokens:,.0f} for ${usd:.2f} "
                               f"({sol_in:.4f} SOL) - {order['reason']}", {"mint": mint})
         else:
-            h = self.held.pop(mint)
-            sol_out = curve.sell_sol(state.vsol, state.vtok, h.tokens) - self.cfg.prio_sol
-            usd_out = max(0.0, sol_out) * self.sol_usd
+            h = self.held[mint]
+            frac = float(order.get("frac", 1.0))
+            amount = h.tokens * frac if frac < 1.0 else h.tokens
+            sol_out = max(0.0, curve.sell_sol(state.vsol, state.vtok, amount) - self.cfg.prio_sol)
+            usd_out = sol_out * self.sol_usd
             self.cash += usd_out
-            pnl = usd_out - h.usd_cost
-            fee_usd = (h.sol_cost * curve.FEE + max(0.0, sol_out) * curve.FEE + 2 * self.cfg.prio_sol) * self.sol_usd
+            fee_sol = sol_out / (1 - curve.FEE) * curve.FEE + self.cfg.prio_sol
+            if frac < 1.0:  # partial take: bank part of the pump, the rest rides on
+                h.tokens -= amount
+                h.sold_sol += sol_out
+                h.sold_usd += usd_out
+                h.fee_sol += fee_sol
+                h.took = True
+                self.b1.log_event("pump_partial", f"{h.symbol}: sold {frac * 100:.0f}% at "
+                                  f"{(sol_out / (h.sol_cost * amount / (h.tokens0 or amount)) - 1) * 100:+.0f}% "
+                                  f"for ${usd_out:.2f}; runner keeps {h.tokens:,.0f} tokens", {"mint": mint})
+                self._persist()
+                return
+            self.held.pop(mint)
+            tokens0 = h.tokens0 or h.tokens
+            total_usd = h.sold_usd + usd_out
+            pnl = total_usd - h.usd_cost
+            fee_usd = (h.sol_cost * curve.FEE + h.fee_sol + fee_sol + self.cfg.prio_sol) * self.sol_usd
+            reason = ("take_partial+" + order["reason"]) if h.took else order["reason"]
             self.b1.record_trade(BookTrade(
-                symbol=h.symbol, side="long", qty=h.tokens, entry_ts=h.fill_ms,
-                entry_price=h.usd_cost / h.tokens, exit_ts=order["due"],
-                exit_price=usd_out / h.tokens if h.tokens else 0.0, pnl=pnl,
+                symbol=h.symbol, side="long", qty=tokens0, entry_ts=h.fill_ms,
+                entry_price=h.usd_cost / tokens0, exit_ts=order["due"],
+                exit_price=total_usd / tokens0 if tokens0 else 0.0, pnl=pnl,
                 pnl_pct=pnl / h.usd_cost if h.usd_cost else 0.0, fees=fee_usd,
                 reason_open=json.dumps({k: round(v, 4) for k, v in h.features.items()}),
-                reason_close=order["reason"], genome_id=h.params_id, regime="pump"))
+                reason_close=reason, genome_id=h.params_id, regime="pump"))
             self.memory.add_trade(h.symbol, h.features, pnl / h.usd_cost if h.usd_cost else 0.0,
-                                  order["reason"], order["due"], (order["due"] - h.fill_ms) / 1000.0)
-            self.b1.log_event("pump_sell", f"{h.symbol}: {order['reason']} after "
+                                  reason, order["due"], (order["due"] - h.fill_ms) / 1000.0)
+            self.b1.log_event("pump_sell", f"{h.symbol}: {reason} after "
                               f"{(order['due'] - h.fill_ms) / 1000:.0f}s for {pnl:+.2f} USD "
                               f"({pnl / h.usd_cost * 100:+.1f}%)", {"mint": mint})
         self._persist()
@@ -271,7 +305,7 @@ class SniperEngine:
         for mint, h in self.held.items():
             t = self.traces.get(mint)
             if t is None:
-                value += h.usd_cost
+                value += h.usd_cost * (h.cost_left_sol() / h.sol_cost if h.sol_cost else 1.0)
                 continue
             sol = curve.sell_sol(t.last.vsol, t.last.vtok, h.tokens) - self.cfg.prio_sol
             value += max(0.0, sol) * self.sol_usd
@@ -282,10 +316,10 @@ class SniperEngine:
         self.b1.record_equity(now_ms, eq, self.cash, eq - self.cash)
         self.b1.set_state(HEARTBEAT_KEY, int(time.time() * 1000))
         self.b1.set_state("open_positions", {
-            h.symbol: {"symbol": h.symbol, "qty": h.tokens, "entry_price": h.usd_cost / h.tokens,
+            h.symbol: {"symbol": h.symbol, "qty": h.tokens, "entry_price": h.usd_cost / (h.tokens0 or h.tokens),
                        "entry_ts": h.fill_ms,
-                       "stop": h.usd_cost / h.tokens * (1 - self.params.stop_loss),
-                       "take_profit": h.usd_cost / h.tokens * (1 + self.params.take_profit),
+                       "stop": h.usd_cost / (h.tokens0 or h.tokens) * (1 - self.params.stop_loss),
+                       "take_profit": h.usd_cost / (h.tokens0 or h.tokens) * (1 + self.params.take_profit),
                        "regime": "pump", "genome_id": h.params_id}
             for h in self.held.values()})
         if eq < self.cfg.start_cash * self.cfg.bust_pct and not self.pending:

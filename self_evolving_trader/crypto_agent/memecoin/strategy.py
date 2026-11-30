@@ -38,12 +38,18 @@ class Params:
     trail_drop: float = 0.10       # ... sell if it falls 10 % from its best
     time_stop_s: float = 180.0
     idle_exit_s: float = 45.0      # nobody trading it any more: get out
+    max_momentum: float = 9.0      # do not buy a coin that already ran this much in 15 s
+    take_frac: float = 0.0         # share sold at take_profit; the rest rides as a runner
+    runner_drop: float = 0.3       # runner sold if it falls this much from its best ...
+    runner_time_s: float = 300.0   # ... or after this long (it never goes back below cost)
 
     BOUNDS = {
         "min_age_s": (0.0, 30.0), "max_age_s": (20.0, 300.0), "min_buyers": (3, 40),
         "min_net_sol": (0.0, 15.0), "max_vsol": (35.0, 85.0), "min_momentum": (0.0, 0.6),
         "take_profit": (0.05, 1.5), "stop_loss": (0.05, 0.5), "trail_arm": (0.05, 0.8),
         "trail_drop": (0.03, 0.4), "time_stop_s": (20.0, 900.0), "idle_exit_s": (10.0, 180.0),
+        "max_momentum": (0.2, 9.0), "take_frac": (0.0, 0.8), "runner_drop": (0.1, 0.8),
+        "runner_time_s": (60.0, 900.0),
     }
 
     def to_dict(self) -> Dict[str, float]:
@@ -178,16 +184,30 @@ def features(trace: TokenTrace, upto: int, now_ms: int) -> Dict[str, float]:
 def entry_ok(f: Dict[str, float], p: Params) -> bool:
     return (p.min_age_s <= f["age_s"] <= p.max_age_s and f["buyers"] >= p.min_buyers
             and f["net_sol"] >= p.min_net_sol and f["vsol"] <= p.max_vsol
-            and f["momentum"] >= p.min_momentum and not f["dev_sold"])
+            and p.min_momentum <= f["momentum"] <= p.max_momentum and not f["dev_sold"])
 
 
 def exit_reason(pnl: float, best: float, held_s: float, idle_s: float, dev_sold: bool,
-                p: Params) -> Optional[str]:
-    """pnl/best are net fractions (after fees) of the SOL put in."""
+                p: Params, took: bool = False) -> Optional[str]:
+    """pnl/best are net fractions (after fees) per unit still held.
+
+    Before the take-profit the position is all-or-nothing. With ``take_frac``
+    > 0 the take-profit sells only that share (``take_partial``) and the rest
+    becomes a runner: it keeps riding the pump, is sold if it gives back
+    ``runner_drop`` from its best or after ``runner_time_s``, and is never
+    allowed to fall back below its cost (house money)."""
     if dev_sold:
         return "dev_sold"
+    if took:
+        if pnl <= max(0.0, best - p.runner_drop):
+            return "runner_stop"
+        if held_s >= p.runner_time_s:
+            return "runner_time"
+        if idle_s >= p.idle_exit_s:
+            return "idle"
+        return None
     if pnl >= p.take_profit:
-        return "quick_profit"
+        return "take_partial" if p.take_frac > 0 else "quick_profit"
     if pnl <= -p.stop_loss:
         return "stop_loss"
     if best >= p.trail_arm and pnl <= best - p.trail_drop:
@@ -223,30 +243,41 @@ def simulate(trace: TokenTrace, p: Params, size_sol: float, prio_sol: float,
     fill_t = trs[entry_at].t + latency_ms
     fi = state_at(trs, fill_t)
     t0 = trs[fi]
-    tokens = curve.buy_tokens(t0.vsol, t0.vtok, size_sol)
+    tokens0 = curve.buy_tokens(t0.vsol, t0.vtok, size_sol)
     cost = size_sol + prio_sol
+    left, got, took = tokens0, 0.0, False
+
+    def sell(decided: int, amount: float) -> float:
+        s = trs[state_at(trs, decided + latency_ms)]
+        return curve.sell_sol(s.vsol, s.vtok, amount) - prio_sol
 
     def close(decided: int, reason: str) -> Dict[str, Any]:
-        s = trs[state_at(trs, decided + latency_ms)]
-        out = curve.sell_sol(s.vsol, s.vtok, tokens) - prio_sol
-        return {"pnl": out / cost - 1.0, "reason": reason, "held_s": (decided - fill_t) / 1000.0}
+        out = got + sell(decided, left)
+        return {"pnl": out / cost - 1.0, "reason": ("take_partial+" + reason) if took else reason,
+                "held_s": (decided - fill_t) / 1000.0}
 
     best, dev = -1.0, False
     last_activity = trs[fi].t
     j = fi + 1
     while True:
         t_idle = last_activity + int(p.idle_exit_s * 1000)
-        t_time = fill_t + int(p.time_stop_s * 1000)
+        t_time = fill_t + int((p.runner_time_s if took else p.time_stop_s) * 1000)
         t_gap = min(t_idle, t_time)
         if j >= len(trs) or t_gap < trs[j].t:
-            return close(max(t_gap, fill_t), "idle" if t_idle <= t_time else "time_stop")
+            why = "idle" if t_idle <= t_time else ("runner_time" if took else "time_stop")
+            return close(max(t_gap, fill_t), why)
         t = trs[j]
         if t.side == "sell" and t.trader == trace.creator:
             dev = True
-        pnl = (curve.sell_sol(t.vsol, t.vtok, tokens) - prio_sol) / cost - 1.0
+        pnl = (curve.sell_sol(t.vsol, t.vtok, left) - prio_sol) / (cost * left / tokens0) - 1.0
         best = max(best, pnl)
-        reason = exit_reason(pnl, best, (t.t - fill_t) / 1000.0, 0.0, dev, p)
-        if reason:
+        reason = exit_reason(pnl, best, (t.t - fill_t) / 1000.0, 0.0, dev, p, took)
+        if reason == "take_partial":
+            amount = left * p.take_frac
+            got += sell(t.t, amount)
+            left -= amount
+            took = True
+        elif reason:
             return close(t.t, reason)
         last_activity = t.t
         j += 1
@@ -275,9 +306,12 @@ def score(traces: Sequence[TokenTrace], p: Params, size_sol: float, prio_sol: fl
 
 def learn(traces: Sequence[TokenTrace], incumbent: Params, size_sol: float, prio_sol: float,
           latency_ms: int, rng: random.Random, candidates: int = 40,
-          min_trades: int = 20) -> Tuple[Params, Dict[str, Any]]:
+          min_trades: int = 40, margin: float = 0.02) -> Tuple[Params, Dict[str, Any]]:
     """Evolve the rules on recorded coins: fit on the older 70 %, then the
-    winner must beat the incumbent on the newer 30 % it never saw."""
+    winner must beat the incumbent on the newer 30 % it never saw - by
+    ``margin`` per trade, on enough trades, while also making money on the
+    fit. (The first version promoted on 6 hold-out trades and fitted noise:
+    one such promotion lost $244 over the next 117 live trades.)"""
     traces = sorted(traces, key=lambda t: t.created_ms)
     cut = int(len(traces) * 0.7)
     fit, hold = traces[:cut], traces[cut:]
@@ -292,11 +326,12 @@ def learn(traces: Sequence[TokenTrace], incumbent: Params, size_sol: float, prio
     inc_hold = score(hold, incumbent, size_sol, prio_sol, latency_ms)
     report: Dict[str, Any] = {"traces": len(traces), "incumbent": incumbent.id,
                               "incumbent_hold": inc_hold, "promoted": False}
+    bar = inc_hold["mean"] + margin if inc_hold["n"] >= 10 else margin
     for _, p, s in scored[:5]:
-        if p.id == incumbent.id:
+        if p.id == incumbent.id or s["mean"] <= 0:
             continue
         h = score(hold, p, size_sol, prio_sol, latency_ms)
-        if h["n"] >= max(5, min_trades // 3) and h["total"] > max(0.0, inc_hold["total"]) and h["mean"] > 0:
+        if h["n"] >= max(20, min_trades // 2) and h["mean"] > max(0.0, bar):
             report.update(promoted=True, champion=p.id, fit=s, hold=h, params=p.to_dict())
             return p, report
     return incumbent, report
