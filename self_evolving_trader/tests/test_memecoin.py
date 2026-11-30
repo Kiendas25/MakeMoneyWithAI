@@ -428,3 +428,24 @@ class TestRedundantFeed(unittest.TestCase):
                 self.assertEqual(m.handle_raw(eng, "not json", dd), 0)
             finally:
                 eng.close()
+
+
+class TestLearnJob(unittest.TestCase):
+    def test_subprocess_matches_in_process(self):
+        from crypto_agent.memecoin import learn_job
+        rng = random.Random(3)
+        with tempfile.TemporaryDirectory() as t:
+            eng = SniperEngine(Path(t), SniperConfig(), sol_usd=SOL_USD)
+            try:
+                for k in range(230):
+                    c = Coin(mint=f"Q{k}", t0=k * 400_000)
+                    eng._archive(c.trace(pump(n_buyers=rng.randint(3, 14),
+                                              then=[(400, "buy", f"x{i}", 1.0) for i in range(rng.randint(0, 9))])))
+                lab = str(Path(t) / "pump_lab.sqlite3")
+                a = learn_job.run(lab, 0, Params().to_dict(), 0.2, 0.0003, 1500, 5)
+                b = learn_job.run_in_subprocess(lab, 0, Params().to_dict(), 0.2, 0.0003, 1500, 5)
+                self.assertEqual(a["best"], b["best"])
+                self.assertEqual(a["report"]["incumbent_hold"], b["report"]["incumbent_hold"])
+                self.assertIn("skipped", learn_job.run(lab, 10 ** 15, Params().to_dict(), 0.2, 0.0003, 1500, 5))
+            finally:
+                eng.close()

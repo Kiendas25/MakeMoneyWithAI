@@ -59,6 +59,7 @@ class SniperConfig:
     # RPC drops each connection every minute or two, and the second one covers
     # the reconnect gap (so held coins are never blind).
     feed_connections: int = 2
+    learn_in_subprocess: bool = True   # never replay thousands of coins on the live loop
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "SniperConfig":
@@ -361,11 +362,22 @@ class SniperEngine:
         knowledge = self.memory.reflect(self._closed_trades())
         if knowledge:
             self.b1.log_event("reflection", "pump memory: " + " | ".join(knowledge))
-        traces = self.load_traces(since)
-        if len(traces) < 200 or self.sol_usd <= 0:
-            return {"skipped": f"only {len(traces)} recorded coins"}
+        if self.sol_usd <= 0:
+            return {"skipped": "no SOL price yet"}
         size_sol = self.cfg.trade_usd / self.sol_usd - self.cfg.prio_sol
-        best, report = learn(traces, self.params, size_sol, self.cfg.prio_sol, self.cfg.latency_ms, self.rng)
+        if self.cfg.learn_in_subprocess:
+            from .learn_job import run_in_subprocess
+            out = run_in_subprocess(str(self.dir / "pump_lab.sqlite3"), since, self.params.to_dict(),
+                                    size_sol, self.cfg.prio_sol, self.cfg.latency_ms,
+                                    self.rng.randrange(1 << 30))
+            if "skipped" in out:
+                return out
+            best, report = Params.from_dict(out["best"]), out["report"]
+        else:
+            traces = self.load_traces(since)
+            if len(traces) < 200:
+                return {"skipped": f"only {len(traces)} recorded coins"}
+            best, report = learn(traces, self.params, size_sol, self.cfg.prio_sol, self.cfg.latency_ms, self.rng)
         gen = self.b1.last_generation() + 1
         hold = report.get("hold") or report["incumbent_hold"]
         self.b1.record_generation(gen, best.id, float(hold.get("mean", 0.0)),
