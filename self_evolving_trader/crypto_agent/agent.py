@@ -16,16 +16,19 @@ two brains, so ``Ctrl-C`` and a restart resume mid-position without confusion.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
+import json
 import logging
 import os
 import signal
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from .brain.memory import DualBrain, MemoryBias
 from .config import Config
-from .core.types import Candle, Position, Signal, Trade, timeframe_ms
+from .core.types import Candle, Lesson, Position, Signal, Trade, timeframe_ms
 from .data.providers import make_provider
 from .evolution.engine import EvolutionEngine, GenerationReport
 from .evolution.reflect import make_reflector
@@ -38,6 +41,8 @@ log = logging.getLogger(__name__)
 
 STEP_COUNT_KEY = "agent.steps"
 LAST_BAR_KEY = "agent.last_bar_ts"
+HEARTBEAT_KEY = "agent.heartbeat"
+FUNDING_KEY = "funding.last_ts"
 
 
 @dataclass
@@ -95,6 +100,12 @@ class TradingAgent:
         self.risk = RiskManager(cfg, self.brain.b1)
         self.engine = EvolutionEngine(cfg, self.brain)
         self.reflector = make_reflector(cfg)
+        from .strategy.metafilter import from_config as _metafilter
+        self.metafilter = _metafilter(cfg)
+        self.radar = None
+        if cfg.radar_enabled:
+            from .radar import Radar
+            self.radar = Radar(cfg, self.brain.b1)
         self._stop = False
         self._champion: Optional[Genome] = None
         # Only a trading agent records what it booted with. An inspection
@@ -182,8 +193,12 @@ class TradingAgent:
     def cycle(self, now_ms: Optional[int] = None) -> CycleResult:
         """Walk the whole universe once: perceive, then decide per symbol."""
         now = now_ms if now_ms is not None else int(time.time() * 1000)
+        # Wall-clock proof of life for dashboards. Bar timestamps cannot serve:
+        # a 1h agent's newest closed bar is always 1-2 hours old.
+        self.brain.b1.set_state(HEARTBEAT_KEY, int(time.time() * 1000))
         history = self.perceive(now)
-        prices = {sym: candles[-1].close for sym, candles in history.items()}
+        prices = self._marks({sym: candles[-1].close for sym, candles in history.items()})
+        self._apply_funding(now, prices)
         equity = self.broker.equity(prices) if prices else self.broker.cash
 
         if not history:
@@ -191,13 +206,24 @@ class TradingAgent:
                 now, 0.0, equity, "no_data", "no market data available", symbol=self.cfg.symbol)])
 
         newest_ts = max(candles[-1].ts for candles in history.values())
+        if self.radar is not None:
+            try:
+                self.radar.refresh()
+            except Exception as exc:  # the radar must never stop trading decisions
+                log.warning("radar refresh failed: %s", exc)
         self.risk.observe_equity(equity, newest_ts)
+        reset = self._maybe_paper_reset(prices, newest_ts)
+        if reset is not None:
+            return reset
         positions = self.brain.b1.load_positions()
         exposure = sum(abs(p.qty) * prices.get(sym, p.entry_price)
                        for sym, p in positions.items())
         self.brain.b1.record_equity(newest_ts, equity, self.broker.cash, exposure)
 
         if self.brain.b1.get_state(LAST_BAR_KEY) == newest_ts:
+            guarded = self._intrabar_guard(now, prices) if self.cfg.intrabar_guard else []
+            if guarded:
+                return CycleResult(newest_ts, self.broker.equity(prices), guarded)
             return CycleResult(newest_ts, equity, [StepResult(
                 newest_ts, prices.get(self.cfg.symbol, 0.0), equity, "waiting",
                 "no new closed bar yet", symbol=self.cfg.symbol)])
@@ -223,9 +249,13 @@ class TradingAgent:
                     symbol, position, genome, frame, i, signal, equity, prices))
             else:
                 open_count = len(self.brain.b1.load_positions())
-                results.append(self._consider_entry(
+                result = self._consider_entry(
                     symbol, genome, frame, i, signal, equity, open_count,
-                    history=history, prices=prices))
+                    history=history, prices=prices)
+                if result.action == "flat" and self._may_explore():
+                    result = self._explore(symbol, candles, i, equity, open_count,
+                                           history, prices) or result
+                results.append(result)
 
         cycle = CycleResult(newest_ts, self.broker.equity(prices), results)
         cycle.lessons = self._maybe_maintenance(steps, history, cycle)
@@ -244,6 +274,9 @@ class TradingAgent:
         # low/high is lookahead, and doing it here but not there would recreate
         # the live-versus-backtest divergence the shared rule engine exists to
         # prevent. The ratchet is applied below, taking effect from bar i + 1.
+        if self._liquidated(position, candle.low, candle.high):
+            return self._close_position(symbol, position, genome, "liquidation",
+                                        float(position.liq_price), candle.ts, signal, prices)
         reason = rules.exit_reason(genome, frame, i, position, signal)
 
         if not reason:
@@ -260,22 +293,36 @@ class TradingAgent:
                 signal=signal,
             )
 
-        exit_price = rules.exit_price_for(reason, position, candle)
+        # The agent exits with a market order placed after the bar has closed,
+        # so the price it can actually get is the close - not the stop or the
+        # target level the bar happened to touch on the way. Filling paper
+        # exits at the level made paper results look better than live ones
+        # could be. The intrabar guard is what catches levels in time.
+        return self._close_position(symbol, position, genome, reason, candle.close,
+                                    candle.ts, signal, prices)
+
+    def _close_position(
+        self, symbol: str, position: Position, genome: Genome, reason: str,
+        exit_price: float, ts: int, signal: Signal,
+        prices: Optional[Dict[str, float]] = None,
+    ) -> StepResult:
         side = "sell" if position.qty > 0 else "buy"
-        fill = self.broker.market_order(side, abs(position.qty), exit_price, candle.ts, symbol)
+        fill = self.broker.market_order(side, abs(position.qty), exit_price, ts, symbol)
         closed_qty = abs(getattr(fill, "qty", abs(position.qty)) or 0.0) or abs(position.qty)
         closed_qty = min(closed_qty, abs(position.qty))
         signed_closed = closed_qty * (1 if position.qty > 0 else -1)
         entry_notional = abs(position.entry_price * signed_closed)
         entry_fee = entry_notional * (self.cfg.fee_bps / 10_000.0)
-        pnl = (fill.price - position.entry_price) * signed_closed - fill.fee - entry_fee
+        share = closed_qty / abs(position.qty) if position.qty else 1.0
+        funding = position.funding * share
+        pnl = (fill.price - position.entry_price) * signed_closed - fill.fee - entry_fee - funding
         trade = Trade(
             symbol=symbol,
             side=position.side,
             qty=closed_qty,
             entry_ts=position.entry_ts,
             entry_price=position.entry_price,
-            exit_ts=candle.ts,
+            exit_ts=ts,
             exit_price=fill.price,
             pnl=pnl,
             pnl_pct=pnl / entry_notional if entry_notional else 0.0,
@@ -293,6 +340,8 @@ class TradingAgent:
         remainder = abs(position.qty) - closed_qty
         if remainder > abs(position.qty) * 1e-6:
             position.qty = remainder * (1 if position.qty > 0 else -1)
+            position.funding -= funding
+            position.margin *= (1.0 - share)
             self.brain.b1.save_position(symbol, position)
             self.brain.b1.log_event(
                 "exit_partial",
@@ -301,14 +350,14 @@ class TradingAgent:
         else:
             self.brain.b1.save_position(symbol, None)
         marks = dict(prices or {})
-        marks[symbol] = candle.close
+        marks[symbol] = exit_price
         equity_after = self.broker.equity(marks)
         self.risk.on_trade_closed(trade, equity_after)
         self.brain.b1.record_decision(
-            candle.ts, symbol, f"close:{reason}", signal, genome.id, executed=True
+            ts, symbol, f"close:{reason}", signal, genome.id, executed=True
         )
         return StepResult(
-            candle.ts, candle.close, equity_after, f"close:{reason}",
+            ts, exit_price, equity_after, f"close:{reason}",
             f"closed {trade.side} at {fill.price:,.2f} for {trade.pnl_pct * 100:+.2f}% "
             f"({trade.pnl:+,.2f})",
             symbol=symbol,
@@ -317,11 +366,173 @@ class TradingAgent:
         )
 
     # ------------------------------------------------------------------
+    def _marks(self, prices: Dict[str, float]) -> Dict[str, float]:
+        """Fresh prices, plus a mark for every holding that has none this cycle.
+
+        A failed fetch (exchanges do answer HTTP 500) used to leave a held
+        symbol out of the map, and the broker marks a missing symbol at 0: a
+        long vanished from equity, the drawdown kill switch fired, and paper
+        mode booked a bust that never happened. A holding with no fresh quote
+        is marked at its last stored close, else its entry price.
+        """
+        marks = dict(prices)
+        positions = None
+        for symbol in self.broker.holdings:
+            if symbol in marks:
+                continue
+            rows = self.brain.b1.load_candles(symbol, self.cfg.timeframe, 1)
+            if rows:
+                marks[symbol] = rows[-1].close
+                continue
+            if positions is None:
+                positions = self.brain.b1.load_positions()
+            if symbol in positions:
+                marks[symbol] = positions[symbol].entry_price
+        return marks
+
+    def _maybe_paper_reset(self, prices: Dict[str, float], ts: int) -> Optional["CycleResult"]:
+        """Paper-only bust-and-restart, so a $100 experiment keeps learning.
+
+        Every bust is counted in Brain 1 (``paper.resets``) and logged, so a
+        reset can never hide a loss: the dashboard and reports show how many
+        times the book blew up.
+        """
+        if (self.cfg.mode != "paper" or not self.cfg.paper_auto_reset
+                or not self.risk.halted):
+            return None
+        reason = self.risk.state.get("halt_reason", "")
+        results: List[StepResult] = []
+        for symbol, position in self.brain.b1.load_positions().items():
+            price = prices.get(symbol, position.entry_price)
+            signal = Signal(0, 0.0, "paper reset after kill switch", {}, position.regime)
+            results.append(self._close_position(
+                symbol, position, self._genome_for_position(position), "paper_reset",
+                price, ts, signal, prices))
+        busted_at = self.broker.equity(prices)
+        self.broker.reset()
+        resets = int(self.brain.b1.get_state("paper.resets", 0) or 0) + 1
+        self.brain.b1.set_state("paper.resets", resets)
+        history = list(self.brain.b1.get_state("paper.reset_log", []) or [])
+        history.append({"ts": ts, "equity": round(busted_at, 4), "reason": reason})
+        self.brain.b1.set_state("paper.reset_log", history[-200:])
+        self.brain.b1.log_event(
+            "paper_reset",
+            f"paper bust #{resets}: equity {busted_at:,.2f} after '{reason}'; "
+            f"book reset to {self.cfg.start_cash:,.2f}",
+            {"resets": resets, "equity": busted_at}, level="WARNING")
+        self.brain.b1.record_equity(ts, self.broker.cash, self.broker.cash, 0.0)
+        self.risk.resume()
+        self.risk.fresh_book()
+        results.append(StepResult(ts, 0.0, self.broker.cash, "paper_reset",
+                                  f"bust #{resets} at {busted_at:,.2f}; reset to "
+                                  f"{self.cfg.start_cash:,.2f}", symbol=self.cfg.symbol))
+        return CycleResult(ts, self.broker.cash, results)
+
+    def latest_price(self, symbol: str) -> Optional[float]:
+        """Last traded price, if the data source has a live quote.
+
+        Synthetic data has no "now" between bars, so the guard stays idle
+        there rather than inventing a price.
+        """
+        source = getattr(self.provider, "inner", self.provider)
+        quote = getattr(source, "latest_price", None)
+        if quote is None:
+            return None
+        return quote(symbol)
+
+    def _intrabar_guard(self, now: int, prices: Dict[str, float]) -> List[StepResult]:
+        """Between bar closes, exit any position whose stop or target the live
+        price has crossed, at that live price."""
+        results: List[StepResult] = []
+        for symbol, position in self.brain.b1.load_positions().items():
+            try:
+                price = self.latest_price(symbol)
+            except Exception as exc:  # a missing quote must not stop the loop
+                log.warning("intrabar guard: no price for %s: %s", symbol, exc)
+                continue
+            if not price or price <= 0:
+                continue
+            long = position.qty > 0
+            reason = None
+            if self._liquidated(position, price, price):
+                reason, price = "liquidation", float(position.liq_price)
+            elif position.stop is not None and (price <= position.stop if long else price >= position.stop):
+                locked = position.stop > position.entry_price if long else position.stop < position.entry_price
+                reason = "trailing_stop" if locked else "stop_loss"
+            elif position.take_profit is not None and (
+                    price >= position.take_profit if long else price <= position.take_profit):
+                reason = "take_profit"
+            if not reason:
+                continue
+            genome = self._genome_for_position(position)
+            marks = dict(prices)
+            marks[symbol] = price
+            signal = Signal(0, 0.0, f"intrabar guard: {reason} at {price:,.2f}", {},
+                            position.regime)
+            self.brain.b1.log_event("intrabar_exit", f"{symbol}: {reason} at {price:,.2f}",
+                                    {"stop": position.stop, "target": position.take_profit})
+            results.append(self._close_position(symbol, position, genome, reason, price,
+                                                now, signal, marks))
+        return results
+
+    # ------------------------------------------------------------------
+    EXPLORE_TAG = "explore "
+
+    def _may_explore(self) -> bool:
+        if self.cfg.mode != "paper" or not self.cfg.paper_explore:
+            return False
+        held = self.brain.b1.load_positions()
+        exploring = sum(1 for sym in held
+                        if str(self.brain.b1.get_state(f"agent.open_reason:{sym}", "") or "")
+                        .startswith(self.EXPLORE_TAG))
+        return exploring < self.cfg.explore_slots and len(held) < self.cfg.max_open_positions
+
+    def _explorers(self) -> List[Genome]:
+        """The best other strategies evolution has found (by hold-out score).
+
+        When the champion stands aside, paper mode lets one of these take a
+        small trade instead of the agent learning nothing: every such trade is
+        live evidence about a strategy the champion is not, and it feeds the
+        same memory and reports. Cached per generation.
+        """
+        gen = self.brain.b1.last_generation()
+        cache = getattr(self, "_explorer_cache", None)
+        if cache and cache[0] == (gen, self.champion.id):
+            return cache[1]
+        out, seen = [], {self.champion.id}
+        for rec in self.brain.b1.top_genomes(40):
+            if rec["id"] in seen or rec.get("status") == "champion":
+                continue
+            seen.add(rec["id"])
+            # Genes untouched: the position must point back at this exact
+            # genome (by id) so its exits keep following its own rules.
+            out.append(Genome.from_dict(rec["genes"], rec["generation"], "explorer"))
+            if len(out) >= self.cfg.explore_pool:
+                break
+        self._explorer_cache = ((gen, self.champion.id), out)
+        return out
+
+    def _explore(self, symbol: str, candles: List[Candle], i: int, equity: float,
+                 open_count: int, history, prices) -> Optional[StepResult]:
+        for g in self._explorers():
+            frame = rules.compute_frame(g, candles, min_edge=rules.min_edge_for(self.cfg))
+            sig = rules.signal_at(g, frame, i)
+            if sig.direction == 0:
+                continue
+            sig = dataclasses.replace(sig, reason=f"{self.EXPLORE_TAG}{g.id[:8]}: {sig.reason}")
+            # One attempt per market per bar: the first alternative with a
+            # signal gets the risk check (and the memory veto) like any entry.
+            return self._consider_entry(symbol, g, frame, i, sig, equity, open_count,
+                                        history=history, prices=prices,
+                                        size_scale=self.cfg.explore_size_mult)
+        return None
+
     def _consider_entry(
         self, symbol: str, genome: Genome, frame: rules.Frame, i: int,
         signal: Signal, equity: float, open_positions: int = 0,
         history: Optional[Dict[str, List[Candle]]] = None,
         prices: Optional[Dict[str, float]] = None,
+        size_scale: float = 1.0,
     ) -> StepResult:
         candle = frame.candles[i]
         if signal.direction == 0:
@@ -330,6 +541,30 @@ class TradingAgent:
             )
             return StepResult(candle.ts, candle.close, equity, "flat", signal.reason,
                               symbol=symbol, signal=signal)
+
+        if self.metafilter is not None:
+            from .strategy.metafilter import entry_features
+            feats = entry_features(genome, frame, i, signal,
+                                   rules.round_trip_cost(self.cfg.fee_bps, self.cfg.slippage_bps))
+            expected = self.metafilter.score(feats) if self.metafilter.applies(feats) else None
+            if expected is not None and expected < self.metafilter.threshold:
+                self.brain.b1.record_decision(
+                    candle.ts, symbol, "veto:metafilter", signal, genome.id, executed=False)
+                return StepResult(
+                    candle.ts, candle.close, equity, "veto:metafilter",
+                    f"meta-filter vetoed: expected {expected * 100:+.3f}% "
+                    f"< {self.metafilter.threshold * 100:+.3f}% ({signal.reason})",
+                    symbol=symbol, signal=signal)
+
+        radar_mult = 1.0
+        if self.radar is not None:
+            view = self.radar.assess()
+            if view.block:
+                self.brain.b1.record_decision(
+                    candle.ts, symbol, "veto:radar", signal, genome.id, executed=False)
+                return StepResult(candle.ts, candle.close, equity, "veto:radar",
+                                  f"radar: {view.block}", symbol=symbol, signal=signal)
+            radar_mult = view.size_mult
 
         bias = self.brain.advice(symbol, signal)
         if bias.vetoes(signal.direction):
@@ -344,7 +579,9 @@ class TradingAgent:
             )
 
         entry_hint = candle.close
-        stop, take_profit = rules.initial_stops(genome, frame, i, entry_hint, signal.direction)
+        probe = rules.is_probe(signal)
+        stop, take_profit = rules.initial_stops(genome, frame, i, entry_hint, signal.direction,
+                                                probe=probe)
         decision = self.risk.check_entry(
             equity=equity,
             cash=self.broker.cash,
@@ -352,7 +589,7 @@ class TradingAgent:
             stop=stop,
             signal=signal,
             risk_scale=float(genome.genes["risk_scale"]),
-            size_mult=bias.size_mult,
+            size_mult=bias.size_mult * radar_mult * rules.probe_size_mult(genome, signal) * size_scale,
             now_ms=candle.ts,
             symbol=symbol,
             open_positions=open_positions,
@@ -362,10 +599,15 @@ class TradingAgent:
             # already is.
             price_history=history,
             holdings=self._notional_held(prices or {}),
+            used_margin=self._margin_used(),
         )
         if not decision.approved:
+            # Keep *why* the risk manager refused next to the signal: "veto:risk"
+            # alone cannot tell a cluster cap from a cooldown or a daily limit.
             self.brain.b1.record_decision(
-                candle.ts, symbol, "veto:risk", signal, genome.id, executed=False
+                candle.ts, symbol, "veto:risk",
+                dataclasses.replace(signal, reason=f"{decision.reason} | {signal.reason}"),
+                genome.id, executed=False,
             )
             return StepResult(
                 candle.ts, candle.close, equity, "veto:risk", decision.reason,
@@ -394,7 +636,8 @@ class TradingAgent:
                 "fill_partial",
                 f"{symbol}: filled {filled_qty:.8f} of {decision.qty:.8f} requested",
                 {"requested": decision.qty, "filled": filled_qty}, level="WARNING")
-        stop, take_profit = rules.initial_stops(genome, frame, i, fill.price, signal.direction)
+        stop, take_profit = rules.initial_stops(genome, frame, i, fill.price, signal.direction,
+                                                probe=probe)
         position = Position(
             symbol=symbol,
             qty=filled_qty * signal.direction,
@@ -405,6 +648,12 @@ class TradingAgent:
             genome_id=genome.id,
             regime=signal.regime,
         )
+        if self.cfg.margin_mode:
+            lev = getattr(decision, "leverage", 0.0) or self.cfg.leverage
+            position.leverage = lev
+            position.margin = filled_qty * fill.price / lev
+            move = 1.0 / lev - self.cfg.maintenance_margin_rate
+            position.liq_price = fill.price * (1.0 - move if signal.direction > 0 else 1.0 + move)
         self.brain.b1.save_position(symbol, position)
         self.brain.b1.set_state(f"agent.open_reason:{symbol}",
                                 f"{signal.reason} | memory {bias.describe()}")
@@ -423,17 +672,55 @@ class TradingAgent:
         self, steps: int, history: Dict[str, List[Candle]], cycle: "CycleResult"
     ) -> List[str]:
         """Sleep and dream: consolidate memories, then evolve."""
-        lessons: List[str] = []
+        lessons: List[str] = self._absorb_shared_lessons()
         if self.cfg.consolidate_every_steps and steps % self.cfg.consolidate_every_steps == 0:
             written = self.brain.consolidate(self.reflector)
             lessons = [l.text for l in written]
-        if self.cfg.evolve_every_steps and steps % self.cfg.evolve_every_steps == 0:
+        # A fresh brain trades the bootstrap archetype until evolution first runs.
+        # Waiting a full interval for that (24 bars = 4 days on 4h) means days of
+        # trading a genome nobody selected, so the first generation runs at once.
+        never_evolved = self.brain.b1.last_generation() == 0
+        if self.cfg.evolve_every_steps and (steps % self.cfg.evolve_every_steps == 0 or never_evolved):
             reports = self.engine.evolve(history)
             if reports:
                 cycle.generation = reports[-1]
                 if any(r.promoted for r in reports):
                     self.refresh_champion()
         return lessons
+
+    def _absorb_shared_lessons(self) -> List[str]:
+        """Pull in what the orchestrator learned from the other agents.
+
+        The orchestrator never writes into this agent's databases (they belong
+        to this process); it drops a file and the agent ingests it here, then
+        renames it so each batch is learned once. The lessons enter Brain 2 as
+        ordinary evidence, so they shape the memory bias exactly as much as
+        their sample counts justify - no more.
+        """
+        from .orchestrator import LESSONS_FILE
+        path = self.cfg.root / LESSONS_FILE
+        if not path.exists():
+            return []
+        try:
+            items = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable %s: %s", path.name, exc)
+            items = []
+        finally:
+            try:
+                path.replace(path.with_suffix(".consumed"))
+            except OSError:
+                pass
+        lessons = [
+            Lesson(text=str(i["text"]), kind=str(i.get("kind", "regime")),
+                   weight=float(i.get("weight", 1.0)), meta=dict(i.get("meta") or {}))
+            for i in (items if isinstance(items, list) else [])
+            if isinstance(i, dict) and str(i.get("text", "")).strip()
+        ]
+        if lessons:
+            self.brain.b2.remember_many(lessons)
+            self.brain.b1.log_event("orchestrator", f"learned {len(lessons)} cross-agent lesson(s)")
+        return [l.text for l in lessons]
 
     # ------------------------------------------------------------------
     def run(self, max_steps: Optional[int] = None, on_step=None) -> List[CycleResult]:
@@ -452,15 +739,24 @@ class TradingAgent:
             {"config": self.cfg.to_dict()},
         )
         self._reconcile_book()
-        cycles: List[CycleResult] = []
+        # A bounded run returns every cycle; an endless one keeps only the
+        # recent ones. Appending forever grew memory by every signal and
+        # result of every 20-second poll for as long as the agent lived.
+        cycles: "Deque[CycleResult] | List[CycleResult]" = (
+            [] if max_steps is not None else collections.deque(maxlen=500))
+        done = 0
         failures = 0
         try:
-            while not self._stop and (max_steps is None or len(cycles) < max_steps):
+            while not self._stop and (max_steps is None or done < max_steps):
                 started = time.time()
+                if self.kill_requested():
+                    self.flatten_and_stop("KILL file found")
+                    break
                 try:
                     cycle = self.cycle()
                     failures = 0
                     cycles.append(cycle)
+                    done += 1
                     for result in cycle.results:
                         log.info(result.line())
                     if on_step:
@@ -475,21 +771,105 @@ class TradingAgent:
                         )
                         break
                     time.sleep(min(300.0, 2.0**failures))
-                if max_steps is not None and len(cycles) >= max_steps:
+                if max_steps is not None and done >= max_steps:
                     break
                 elapsed = time.time() - started
                 self._sleep(max(0.0, self.cfg.poll_seconds - elapsed))
         finally:
-            self.brain.b1.log_event("stop", f"agent stopped after {len(cycles)} cycles")
+            self.brain.b1.log_event("stop", f"agent stopped after {done} cycles")
             _release_lock(lock)
-        return cycles
+        return list(cycles)
+
+    def kill_requested(self) -> bool:
+        """An operator-owned emergency stop: create ``<data_dir>/KILL``."""
+        from pathlib import Path
+        return (Path(self.cfg.data_dir) / "KILL").exists()
+
+    def flatten_and_stop(self, why: str) -> List[StepResult]:
+        """Close every open position at market and stop the loop."""
+        results: List[StepResult] = []
+        now = int(time.time() * 1000)
+        for symbol, position in self.brain.b1.load_positions().items():
+            try:
+                price = self.latest_price(symbol) or position.entry_price
+                signal = Signal(0, 0.0, f"kill switch: {why}", {}, position.regime)
+                results.append(self._close_position(
+                    symbol, position, self._genome_for_position(position), "kill_switch",
+                    price, now, signal))
+            except Exception as exc:  # keep trying the rest; report loudly
+                log.error("kill switch could not close %s: %s", symbol, exc)
+                self.brain.b1.log_event("kill_error", f"{symbol}: {exc}", level="ERROR")
+        self.risk.halt(f"kill switch: {why}")
+        self.brain.b1.log_event("kill", f"flattened {len(results)} positions: {why}", level="ERROR")
+        self._stop = True
+        return results
 
     def _notional_held(self, prices: Dict[str, float]) -> Dict[str, float]:
-        """Current exposure per market, in quote currency."""
-        return {
-            symbol: abs(position.qty) * prices.get(symbol, position.entry_price)
-            for symbol, position in self.brain.b1.load_positions().items()
-        }
+        """Current exposure per market, in quote currency.
+
+        In margin mode the exposure caps are expressed in margin (money at
+        stake), so this returns margin per market; a position opened before
+        margin mode counts at its full 1x notional.
+        """
+        positions = self.brain.b1.load_positions().items()
+        if self.cfg.margin_mode:
+            return {symbol: (p.margin if p.margin > 0 else abs(p.qty) * p.entry_price)
+                    for symbol, p in positions}
+        return {symbol: abs(p.qty) * prices.get(symbol, p.entry_price) for symbol, p in positions}
+
+    def _margin_used(self) -> float:
+        if not self.cfg.margin_mode:
+            return 0.0
+        return sum(p.margin if p.margin > 0 else abs(p.qty) * p.entry_price
+                   for p in self.brain.b1.load_positions().values())
+
+    @staticmethod
+    def _liquidated(position: Position, low: float, high: float) -> bool:
+        if not position.liq_price:
+            return False
+        return low <= position.liq_price if position.qty > 0 else high >= position.liq_price
+
+    def _apply_funding(self, now: int, prices: Dict[str, float]) -> None:
+        """Charge or credit perpetual funding at each 00/08/16 UTC boundary.
+
+        A position pays ``qty * price * rate`` at every boundary it was open
+        across: positive rates make longs pay and shorts receive. The amount
+        moves the wallet now and is subtracted from the trade's P&L at close.
+        """
+        if not self.cfg.funding_enabled or not hasattr(self.broker, "adjust_cash"):
+            return
+        period = 8 * 3_600_000
+        last = self.brain.b1.get_state(FUNDING_KEY)
+        if last is None:
+            self.brain.b1.set_state(FUNDING_KEY, now // period * period)
+            return
+        boundary = int(last) + period
+        if boundary > now:
+            return
+        positions = self.brain.b1.load_positions()
+        while boundary <= now:
+            for symbol, p in positions.items():
+                if p.entry_ts >= boundary:
+                    continue
+                rate = self._funding_rate(symbol)
+                pay = p.qty * prices.get(symbol, p.entry_price) * rate
+                p.funding += pay
+                self.broker.adjust_cash(-pay, f"funding {symbol} {rate * 100:+.4f}%")
+            last, boundary = boundary, boundary + period
+        for symbol, p in positions.items():
+            self.brain.b1.save_position(symbol, p)
+        self.brain.b1.set_state(FUNDING_KEY, last)
+
+    def _funding_rate(self, symbol: str) -> float:
+        getter = getattr(self.provider, "funding_rate", None)
+        if getter is not None:
+            try:
+                rate = getter(symbol)
+                if rate is not None:
+                    return float(rate)
+            except Exception as exc:  # fall back to the configured rate
+                log.warning("funding rate for %s unavailable: %s", symbol, exc)
+        return self.cfg.funding_rate_8h
 
     def _reconcile_book(self) -> None:
         """Trust the exchange over our own records before trading anything.
@@ -576,26 +956,78 @@ def _fmt_ts(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts / 1000)) if ts else "----"
 
 
-def _acquire_lock(cfg: Config):
-    """Refuse to run two agents against one set of brains."""
-    path = cfg.lock_path
-    if path.exists():
+class _AgentLock:
+    """An OS-level exclusive lock on ``cfg.lock_path``.
+
+    A PID written into a file is not enough: when an agent is killed the file
+    stays behind, Windows hands that PID to some unrelated process, and the
+    agent then refuses to start "because another agent is running" - forever.
+    An OS lock (``msvcrt.locking`` / ``fcntl.flock``) is released by the
+    kernel the moment the holding process dies, however it dies. The PID is
+    still written into the file, for humans.
+    """
+
+    def __init__(self, path) -> None:
+        self.path = path
+        self.fh = None
+
+    def acquire(self) -> "_AgentLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+")
         try:
-            pid = int(path.read_text().strip() or 0)
-        except ValueError:
-            pid = 0
-        if pid and _pid_alive(pid):
-            raise RuntimeError(f"another agent is already running (pid {pid}); lock at {path}")
-    path.write_text(str(os.getpid()))
-    return path
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                fh.seek(0)
+                holder = fh.read().strip() or "?"
+            except OSError:  # Windows: the holder's locked byte cannot be read
+                holder = "?"
+            fh.close()
+            raise RuntimeError(
+                f"another agent is already running (pid {holder}); lock at {self.path}")
+        fh.seek(0)
+        fh.truncate()
+        # Byte 0 is the locked byte on Windows; the PID goes after it so
+        # writing it never touches the locked region's semantics.
+        fh.write(f" {os.getpid()}")
+        fh.flush()
+        self.fh = fh
+        return self
+
+    def release(self) -> None:
+        fh, self.fh = self.fh, None
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:  # pragma: no cover - best effort
+            pass
+        # The file is deliberately left in place. Unlinking it after unlocking
+        # lets a waiting process lock the old inode while a third creates and
+        # locks a new file at the same path: two agents on one brain.
+        fh.close()
 
 
-def _release_lock(path) -> None:
-    try:
-        if path and path.exists():
-            path.unlink()
-    except OSError:  # pragma: no cover - best effort
-        pass
+def _acquire_lock(cfg: Config) -> _AgentLock:
+    """Refuse to run two agents against one set of brains."""
+    return _AgentLock(cfg.lock_path).acquire()
+
+
+def _release_lock(lock) -> None:
+    if isinstance(lock, _AgentLock):
+        lock.release()
 
 
 def _pid_alive(pid: int) -> bool:

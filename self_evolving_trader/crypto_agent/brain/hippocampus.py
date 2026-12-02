@@ -514,6 +514,10 @@ def _position_to_dict(p: Position) -> Dict[str, Any]:
         "genome_id": p.genome_id,
         "regime": p.regime,
         "bars_held": p.bars_held,
+        "margin": p.margin,
+        "leverage": p.leverage,
+        "liq_price": p.liq_price,
+        "funding": p.funding,
     }
 
 

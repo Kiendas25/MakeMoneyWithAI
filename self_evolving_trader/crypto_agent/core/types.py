@@ -96,6 +96,12 @@ class Position:
     genome_id: str = ""
     regime: str = "unknown"
     bars_held: int = 0
+    # Margin mode (paper): margin posted, leverage, liquidation price, and
+    # funding paid so far (negative = received). 0 / None for 1x positions.
+    margin: float = 0.0
+    leverage: float = 1.0
+    liq_price: Optional[float] = None
+    funding: float = 0.0
 
     @property
     def side(self) -> str:

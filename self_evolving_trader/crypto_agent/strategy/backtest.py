@@ -61,11 +61,25 @@ def simulate(
     candles: Sequence[Candle],
     cfg: Config,
     start_cash: Optional[float] = None,
+    trade_from: int = 0,
+    entry_hook=None,
 ) -> BacktestResult:
-    if len(candles) < 60:
+    """Simulate ``genome`` over ``candles``.
+
+    ``trade_from`` lets a caller hand over leading context bars that only warm
+    the indicators up: no signal, trade, equity point or benchmark price is
+    taken before that index. Walk-forward uses it so a hold-out window is
+    traded from its first bar instead of losing up to ~220 bars to warm-up.
+
+    ``entry_hook(genome, frame, i, signal) -> bool`` is asked before every
+    entry; returning False skips it. The live agent applies the same hook
+    (the meta-filter), so backtest and live cannot disagree about it.
+    """
+    if len(candles) - trade_from < 30 or len(candles) < 60:
         return BacktestResult(BacktestMetrics(final_equity=start_cash or cfg.start_cash))
 
     frame = rules.compute_frame(genome, candles, min_edge=rules.min_edge_for(cfg))
+    first = max(frame.warmup, trade_from)
     fee_rate = cfg.fee_bps / 10_000.0
     slip = cfg.slippage_bps / 10_000.0
 
@@ -77,7 +91,7 @@ def simulate(
     trades: List[Trade] = []
     bars_in_market = 0
 
-    for i in range(frame.warmup, len(candles)):
+    for i in range(first, len(candles)):
         candle = candles[i]
         signal = rules.signal_at(genome, frame, i)
 
@@ -126,17 +140,19 @@ def simulate(
                 # bar i + 1 to test.
                 position.stop = rules.update_trailing_stop(genome, frame, i, position)
 
-        if position is None and signal.direction != 0:
+        if position is None and signal.direction != 0 and (
+                entry_hook is None or entry_hook(genome, frame, i, signal)):
             equity_now = cash
             entry_raw = candle.close
             fill = entry_raw * (1 + slip) if signal.direction > 0 else entry_raw * (1 - slip)
-            stop, take_profit = rules.initial_stops(genome, frame, i, fill, signal.direction)
+            stop, take_profit = rules.initial_stops(genome, frame, i, fill, signal.direction,
+                                                    probe=rules.is_probe(signal))
             qty = position_size(
                 equity_now,
                 fill,
                 stop,
                 cfg,
-                float(genome.genes["risk_scale"]),
+                float(genome.genes["risk_scale"]) * rules.probe_size_mult(genome, signal),
                 cash=cash if signal.direction > 0 else None,
             )
             if qty > 0:
@@ -197,7 +213,7 @@ def simulate(
     # the benchmark over the full range mixes in pre-warmup drift the
     # strategy could not possibly have captured or avoided, and skews
     # excess_return, which carries most of the fitness weight.
-    benchmark_return = buy_and_hold(candles[frame.warmup:], cfg).total_return
+    benchmark_return = buy_and_hold(candles[first:], cfg).total_return
     metrics = compute_metrics(
         equity_curve,
         trades,
@@ -359,7 +375,33 @@ def _aggregate_metrics(results: Sequence[BacktestResult]) -> BacktestMetrics:
     )
 
 
-def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> WalkForwardResult:
+def context_bars(genome: Genome) -> int:
+    """Bars of history a genome needs before its first fully-formed signal,
+    plus what the regime's volatility reference needs to warm up."""
+    g = genome.genes
+    warm = max(int(g["ema_slow"]), int(g["rsi_len"]) + 1, int(g["atr_len"]) + 1,
+               int(g["breakout_len"]), int(g["bb_len"]), int(g["vol_len"]),
+               int(g["slope_len"]), 35) + 1
+    return warm + int(g["vol_len"]) + 60
+
+
+def max_context_bars() -> int:
+    """``context_bars`` for the slowest genome the gene bounds allow.
+
+    Walk-forward anchors its first fold here for *every* genome, so all
+    genomes are compared on identical windows and even the slowest one has a
+    fully warmed-up fit window and hold-out.
+    """
+    from .genome import GENE_SPECS  # local: keep the module surface unchanged
+    hi = {name: int(spec.high) for name, spec in GENE_SPECS.items() if spec.kind == "int"}
+    warm = max(hi.get("ema_slow", 0), hi.get("rsi_len", 0) + 1, hi.get("atr_len", 0) + 1,
+               hi.get("breakout_len", 0), hi.get("bb_len", 0), hi.get("vol_len", 0),
+               hi.get("slope_len", 0), 35) + 1
+    return warm + hi.get("vol_len", 0) + 60
+
+
+def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config,
+                 entry_hook=None) -> WalkForwardResult:
     """Anchored, multi-fold walk-forward evaluation.
 
     A single fixed hold-out at the tail of history gets implicitly selected on
@@ -374,12 +416,14 @@ def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> Walk
     """
     n = len(candles)
     folds_n = max(1, cfg.walk_forward_folds)
-    min_fit = 100  # simulate() itself refuses fewer than 60 bars; leave headroom
+    # The first fit window must hold the slowest genome's whole warm-up, or it
+    # (and the first hold-out) would be evaluated on bars it cannot trade.
+    min_fit = max(100, max_context_bars())
 
     def _single_fold() -> WalkForwardResult:
         # Not enough history for an honest fit/hold-out split at all: fall
         # back to evaluating on everything, same as having no hold-out.
-        only = simulate(genome, candles, cfg)
+        only = simulate(genome, candles, cfg, entry_hook=entry_hook)
         return WalkForwardResult(
             in_sample=only, out_sample=only, folds=[Fold(only, only, (0, n), (0, n))]
         )
@@ -399,9 +443,17 @@ def walk_forward(genome: Genome, candles: Sequence[Candle], cfg: Config) -> Walk
         if hold_end - hold_start < 30:
             break
         fit_slice = candles[:fit_end]
-        hold_slice = candles[hold_start:hold_end]
-        fit_result = simulate(genome, fit_slice, cfg)
-        hold_result = simulate(genome, hold_slice, cfg)
+        # Give the hold-out the bars right before it as indicator context
+        # only. Simulating the bare slice made every genome burn its warm-up
+        # (up to ~220 bars of a 400-bar window) before it could trade, which
+        # starved slow genomes of hold-out trades and quietly biased
+        # promotion toward fast, noisy ones. The context bars precede the
+        # window, so nothing from inside it leaks into the indicators early.
+        ctx_start = max(0, hold_start - context_bars(genome))
+        hold_slice = candles[ctx_start:hold_end]
+        fit_result = simulate(genome, fit_slice, cfg, entry_hook=entry_hook)
+        hold_result = simulate(genome, hold_slice, cfg, trade_from=hold_start - ctx_start,
+                               entry_hook=entry_hook)
         folds.append(Fold(fit_result, hold_result, (0, fit_end), (hold_start, hold_end)))
         fit_end = hold_end  # anchor: next fold's fit window absorbs this hold-out
 

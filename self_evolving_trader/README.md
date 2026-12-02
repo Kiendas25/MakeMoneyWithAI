@@ -24,6 +24,92 @@ Runs on the **standard library alone** — no numpy, no pandas, no framework.
 
 ---
 
+## Overnight audit (2026-11-28): what changed and what it measured
+
+All numbers below come from ~3 years of real Binance 1h/4h candles for ten
+coins, not from synthetic data.
+
+**Two bugs that were quietly deciding results**
+
+- *Regimes were a constant.* `regime_at` used daily-bar cut-offs; on BTC 1h,
+  95% of bars were `range_low_vol`. It now measures trend as drift against
+  noise over the slope window and volatility against its own 240-bar mean,
+  which gives the same meaning on any timeframe (BTC 1h: 69% range,
+  15% up, 16% down; vol bands 25/52/23).
+- *Hold-outs lost half their bars to warm-up.* Each walk-forward hold-out was
+  simulated alone, so a slow genome burned up to ~220 of 400 bars before it
+  could trade, failed the trade-count gate, and promotion leaned toward fast,
+  noisy genomes. Hold-outs now get indicator-only context from the bars before
+  them, and every genome is compared on the same windows.
+
+**Live realism**
+
+- *Intrabar guard*: between bar closes the agent watches the live price of
+  open positions every poll and exits at that price when a stop or target is
+  crossed. Bar-close exits fill at the close, not at the level the bar touched
+  (paper used to look better than live could be).
+- Live hardening (live stays off unless you turn it on): `live_capital_cap`
+  (the agent only sizes and sells its own slice of the account),
+  `exchange_sandbox` (testnet), a `KILL` file in the data dir that flattens
+  and stops, and live mode now requires the intrabar guard.
+- `paper_auto_reset` (paper only): a busted book is restored and counted, so
+  small experiments keep learning; Mission Control subtracts every bust.
+
+**Learned helpers (both off by default, both must earn their place)**
+
+- *Meta-filter* (`metafilter_path`, `models/metafilter_1h.json`): a boosted-tree
+  model that scores each entry's expected net return from features known at
+  the entry bar. On the ten best unseen genomes, in the untouched last 20% of
+  time, it turned -0.165%/trade into +0.291%/trade while keeping 25% of
+  trades, and improved 9 of 10 markets - but profit is **not** proven
+  (P(mean > 0) = 0.82, worse than unfiltered in 3 of 8 months). It runs as an
+  A/B paper agent first.
+- *Radar* (`radar_enabled`, `news_model_path`): blocks entries around
+  high-impact USD calendar events and shrinks/blocks them on high-risk crypto
+  headlines scored by a TF-IDF model trained on real post-headline moves.
+
+**The finding that matters most.** Across 796k simulated trades from 120
+random genomes the average trade lost 0.29% - almost exactly the 0.30% round
+trip. Before costs these indicator strategies have roughly zero edge on 1h.
+Filters can avoid bad trades; they cannot create edge that is not there. Costs
+(fee tier, BNB discount, maker orders) and timeframe are first-order levers.
+
+**Mission Control**: `python -m crypto_agent.mission_control --runs <folder> --open`
+shows every agent of a runs folder live (one sub-folder per agent).
+
+**Orchestrator**: `python -m crypto_agent.orchestrator --runs <folder>` (every 15
+min; `--once` for one pass, `--no-share` to only report) learns from all agents
+at once. For every closed trade it rebuilds the best and worst open profit from
+stored bars and labels why it ended that way (target hit, trailing banked it,
+fees ate a small win, was winning and gave it back, wrong from the first bar).
+It aggregates by timeframe, side, regime, exit and leading module, writes advice
+backed by sample counts (`_orchestrator/report.json`, `relatorio.md`, and a
+Mission Control panel), and shares knowledge without touching any running
+agent's database: it drops `immigrants.json` (another agent's champion with a
+positive hold-out *and* positive live net) and `shared_lessons.json` (cross-agent
+patterns with 12+ trades) into each agent's data folder; the agent absorbs them
+itself. Immigrants enter the tail of the population and must still pass that
+agent's own walk-forward gate. Nothing is re-sent until the evidence changes.
+
+**Strategist**: `python -m crypto_agent.strategist --runs <folder>` (hourly;
+`--once` for one pass) invents strategies no agent has tried. For each exchange
+agent it catalogues every genome that agent ever evaluated plus every agent's
+champion, generates a few hundred candidates (fresh random rule sets, cross-breeds
+and heavy mutations of *other* agents' champions), drops anything closer than
+0.08 normalised gene distance to what was already tried, keeps the most novel of
+each kind in equal shares (36 per agent; pure novelty ranking only ever picks
+random corners, which almost always lose), and scores them with the
+agent's own `evaluate` (same walk-forward, same deflation, same gates). A
+candidate passes if it clears enough hold-out trades, the drawdown cap, the
+generalisation check and has a positive hold-out; the report also counts how
+many beat the agent's champion re-scored on the same candles (that is the
+agent's own promotion test, so it is not repeated as an entry bar). The best 3 go into `immigrants_strategist.json`
+(a separate file, so it never races the orchestrator); the engine absorbs every
+`immigrants*.json`. Sent strategies are candidates, not champions: they still
+have to win the agent's promotion margin. Report: `_strategist/report.json`,
+`relatorio.md`, a Mission Control panel (with failure reasons per agent and
+whether the current champion came from the strategist).
+
 ## Quickstart
 
 ```bash
@@ -546,3 +632,19 @@ be good:
   evidence either way.
 - **Past performance, synthetic or historical, does not predict future
   returns.** Nothing here is financial advice.
+
+**Maximum-risk mode** (`leverage_mode: "max"`, paper): each trade uses the
+highest leverage, up to `leverage` (125x ceiling), whose liquidation price
+still sits beyond the trade's stop plus `liq_buffer`. A 3 % stop gets ~27x, a
+0.5 % stop ~90x; the margin per trade stays `margin_per_trade`.
+
+**pump.fun paper sniper** (`python -m crypto_agent.memecoin --dir <folder>`,
+needs `pip install websockets`): watches every new pump.fun coin through
+PumpPortal's free data websocket, buys young coins that show real demand
+(distinct buyers, net SOL in, rising price, creator not selling, not far up the
+curve) and sells on the first exit - a quick take-profit that can fire seconds
+after entry, stop, trailing stop, creator sell, time or inactivity. Fills are
+simulated on the bonding curve (1.25 % fee per side, priority fee, 1.5 s
+latency). Every coin's first five minutes are recorded and the rules are
+re-fitted hourly on the last 24 h, promoted only if they win on the newest
+30 % of coins they were not fitted on. Paper only: no wallet, no transactions.

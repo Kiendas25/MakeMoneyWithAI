@@ -206,6 +206,13 @@ class TestAgentEndToEnd(unittest.TestCase):
         )
         self.assertTrue(all(row["equity"] > 0 for row in curve))
 
+    def test_fresh_brain_evolves_on_its_first_step_then_waits(self):
+        self._replay(bars=1)
+        first = self.agent.brain.b1.last_generation()
+        self.assertGreaterEqual(first, 1)          # did not wait 40 bars for the first generation
+        self._replay(bars=5)                        # replays bars 0..4 again: only bar 1..4 are new
+        self.assertEqual(self.agent.brain.b1.last_generation(), first)
+
     def test_a_second_pass_over_the_same_bar_does_nothing(self):
         now = self.start_ts + 240 * self.step_ms
         self.agent.step(now_ms=now)

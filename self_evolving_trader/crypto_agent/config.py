@@ -30,11 +30,67 @@ class Config:
     timeframe: str = "1h"
     provider: str = "synthetic"  # synthetic | binance | ccxt
     exchange: str = "binance"  # used when provider == ccxt
+    # Live only: route orders to the exchange's test network (fake money,
+    # real order flow). Needs testnet API keys, not your real ones.
+    exchange_sandbox: bool = False
+    # Live only: the most quote currency (e.g. USDT) the agent may treat as
+    # its own. 0 = no cap (the whole free balance). With a cap the agent
+    # also only counts coins it bought itself, so pre-existing holdings in
+    # the account are never sized against or sold.
+    live_capital_cap: float = 0.0
     history_bars: int = 1500
+
+    # --- exploration (paper only) ---
+    # When the champion has no signal on a market, let one of the next-best
+    # evolved strategies take a smaller trade there, so an idle agent keeps
+    # collecting live evidence. Explorer trades are tagged "explore ..." in
+    # their open reason and capped at explore_slots positions at a time.
+    paper_explore: bool = False
+    explore_slots: int = 2
+    explore_size_mult: float = 0.5
+    explore_pool: int = 6
+
+    # --- margin / leverage (paper only) ---
+    # Isolated-margin simulation of a USDT-M perpetual account. With
+    # leverage > 1 (or a margin_per_trade cap) each position posts its own
+    # margin - min(margin_per_trade, max_position_pct * equity) - and controls
+    # margin * leverage of notional. It is liquidated when the price moves
+    # 1/leverage - maintenance_margin_rate against it, losing that margin.
+    leverage: float = 1.0                  # "fixed": every trade; "max": the ceiling
+    # "max" = maximum-risk mode: each trade uses the highest leverage (up to
+    # ``leverage``) whose liquidation price still sits beyond its stop.
+    leverage_mode: str = "fixed"
+    liq_buffer: float = 0.002              # gap kept between stop and liquidation
+    margin_per_trade: float = 0.0          # quote currency; 0 = no fixed cap
+    maintenance_margin_rate: float = 0.004  # Binance USDT-M tier 1 is 0.4%
+    # Perpetual funding: every 8 h (00/08/16 UTC) longs pay shorts when the
+    # rate is positive. The real last rate comes from Binance's public
+    # futures endpoint when available; funding_rate_8h is the fallback.
+    funding_enabled: bool = False
+    funding_rate_8h: float = 0.0001
 
     # --- runtime ---
     mode: str = "paper"  # paper | live
     poll_seconds: float = 60.0
+    # Between bar closes, watch the live price of open positions every poll and
+    # exit as soon as a stop or target is crossed. Without it a 1h agent finds
+    # out about a stop up to an hour late and sells at whatever price is left.
+    intrabar_guard: bool = True
+    # Paper only: when the kill switch trips, liquidate the paper book, restore
+    # start_cash and keep going, counting each bust. Lessons are kept, so the
+    # agent learns from the blow-up instead of stopping. Refused in live mode.
+    paper_auto_reset: bool = False
+    # Optional learned entry filter (see strategy/metafilter.py). Empty = off.
+    # When set, the same filter gates entries in the live loop *and* inside
+    # every backtest evolution runs, so genomes are bred to work with it.
+    metafilter_path: str = ""
+    # Event & news radar (crypto_agent/radar.py). Off by default.
+    radar_enabled: bool = False
+    radar_pre_minutes: float = 30.0   # no new entries this long before a high-impact event
+    radar_post_minutes: float = 60.0  # ... and this long after it
+    radar_countries: str = "USD"      # calendar currencies that matter for crypto
+    radar_news_window_minutes: float = 60.0
+    news_model_path: str = ""         # trained headline model; empty = calendar only
     data_dir: str = "./agent_data"
     seed: int = 7
     log_level: str = "INFO"
@@ -170,6 +226,10 @@ class Config:
                 out[name] = raw
         return out
 
+    @property
+    def margin_mode(self) -> bool:
+        return self.leverage > 1.0 or self.margin_per_trade > 0
+
     def validate(self) -> None:
         from .core.types import timeframe_ms  # local import to avoid cycles
 
@@ -186,6 +246,27 @@ class Config:
             raise ValueError("max_position_pct must be in (0, 1]")
         if not 0 < self.max_drawdown_pct <= 1.0:
             raise ValueError("max_drawdown_pct must be in (0, 1]")
+        if self.mode == "live" and not self.intrabar_guard:
+            raise ValueError("live mode requires intrabar_guard: stops must be watched between bars")
+        if self.live_capital_cap < 0:
+            raise ValueError("live_capital_cap must be >= 0")
+        if not 1.0 <= self.leverage <= 125.0:
+            raise ValueError("leverage must be in [1, 125] (Binance's ceiling)")
+        if self.leverage_mode not in ("fixed", "max"):
+            raise ValueError("leverage_mode must be 'fixed' or 'max'")
+        if self.margin_per_trade < 0:
+            raise ValueError("margin_per_trade must be >= 0")
+        if not 0.0 <= self.maintenance_margin_rate < 1.0 / self.leverage:
+            raise ValueError("maintenance_margin_rate must be below 1/leverage")
+        if self.mode == "live" and self.paper_explore:
+            raise ValueError("paper_explore is paper-only: live trades only the champion")
+        if not 0 < self.explore_size_mult <= 1.0:
+            raise ValueError("explore_size_mult must be in (0, 1]")
+        if self.mode == "live" and (self.margin_mode or self.funding_enabled):
+            raise ValueError("leverage, margin and funding are simulated in paper mode only; "
+                             "the live brokers trade spot without leverage")
+        if self.paper_auto_reset and self.mode == "live":
+            raise ValueError("paper_auto_reset is paper-only; a live agent must stay halted")
         if self.population_size < 4:
             raise ValueError("population_size must be >= 4")
         if self.elite_count >= self.population_size:
